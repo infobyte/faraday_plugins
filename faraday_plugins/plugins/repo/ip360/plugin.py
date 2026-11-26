@@ -11,7 +11,10 @@ from faraday_plugins.plugins.plugin import PluginBase
 def calculate_severity(number):
     if number is None:
         return "info"
-    number = float(number)
+    try:
+        number = float(number)
+    except (TypeError, ValueError):
+        return "info"
     # Based in CVSS V2
     if 0 <= number < 4.0:
         return "low"
@@ -80,12 +83,15 @@ class Ip360Plugin(PluginBase):
         parser = Ip360Parser(output)
         for host, interface, service, vulnerability in parser.parse():
             h_id = self.createAndAddHost(host.get("name"), host.get("os"), hostnames=interface.get("hostname_resolution"))
-            if service.get("port") == "-":
+            port_value = service.get("port")
+            if not port_value or port_value == "-":
                 port = "0"
                 protocol = "unknown"
+            elif "/" in port_value:
+                port, protocol = port_value.split("/", 1)
             else:
-                port = service.get("port").split("/")[0]
-                protocol = service.get("port").split("/")[1]
+                port = port_value
+                protocol = "unknown"
 
             s_id = self.createAndAddServiceToHost(
                 h_id,
