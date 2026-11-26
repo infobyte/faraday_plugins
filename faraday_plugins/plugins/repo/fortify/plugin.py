@@ -9,6 +9,9 @@ from lxml import objectify
 from faraday_plugins.plugins.plugin import PluginByExtension
 
 
+MAX_ZIP_MEMBER_SIZE = 100 * 1024 * 1024
+
+
 class FortifyPlugin(PluginByExtension):
     """
     Example plugin to parse nmap output.
@@ -215,21 +218,21 @@ class FortifyParser:
             return
         try:
             with ZipFile(io.BytesIO(output)) as fprcontent:
-                try:
-                    self.fvdl = objectify.fromstring(fprcontent.read('audit.fvdl'))
-                except KeyError:
-                    pass
-                try:
-                    self.webinspect = objectify.fromstring(fprcontent.read('webinspect.xml'))
-                except KeyError:
-                    pass
-                try:
-                    self.audit = objectify.fromstring(fprcontent.read('audit.xml'))
-                except KeyError:
-                    pass
+                self.fvdl = self._load_member(fprcontent, 'audit.fvdl')
+                self.webinspect = self._load_member(fprcontent, 'webinspect.xml')
+                self.audit = self._load_member(fprcontent, 'audit.xml')
         except Exception:
             # Not a valid fpr — leave fvdl/webinspect None and let caller skip.
             pass
+
+    def _load_member(self, zf, name):
+        try:
+            info = zf.getinfo(name)
+        except KeyError:
+            return None
+        if info.file_size > MAX_ZIP_MEMBER_SIZE:
+            return None
+        return objectify.fromstring(zf.read(info))
 
     def _process_fvdl(self):
         for vuln in self.fvdl.Vulnerabilities.iterchildren():
@@ -384,10 +387,20 @@ class FortifyParser:
                 self.suppressed.append(issue.get('instanceId'))
 
         if self.fvdl is not None:
-            self._process_fvdl()
+            try:
+                self._process_fvdl()
+            except Exception:
+                self.fvdl = None
+                self.vulns = {}
+                self.hosts = {}
+                self.vuln_classes = []
 
         if self.webinspect is not None:
-            self._process_webinspect()
+            try:
+                self._process_webinspect()
+            except Exception:
+                self.webinspect = None
+                self.sast_vulns = []
 
     def calculate_severity(self, vuln):
 
@@ -475,7 +488,7 @@ class FortifyParser:
                 references_elements = description.References.getchildren()
                 for reference in references_elements:
                     for children in reference.getchildren():
-                        name = children.tag.split("}")[1]
+                        name = children.tag.rsplit("}", 1)[-1]
                         value = children.text
                         references.append(f"{name}: {value}")
             self.descriptions[description.get("classID")]['references'] = references
