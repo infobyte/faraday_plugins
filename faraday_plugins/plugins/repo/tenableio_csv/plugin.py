@@ -7,10 +7,11 @@ See the file 'doc/LICENSE' for the license information
 
 import csv
 import io
-import sys
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 from faraday_plugins.plugins.plugins_utils import get_severity_from_cvss
+
+MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
 
 __author__ = "Gabriel Franco"
 __copyright__ = "Copyright (c) 2026, Infobyte LLC"
@@ -55,7 +56,13 @@ class TenableIOCSVExport(PluginCSVFormat):
         self._temp_file_extension = "csv"
 
     def parseOutputString(self, output, debug=False):
-        csv.field_size_limit(sys.maxsize)
+        previous_limit = csv.field_size_limit(MAX_CSV_FIELD_SIZE)
+        try:
+            return self._parse_output_string(output, debug)
+        finally:
+            csv.field_size_limit(previous_limit)
+
+    def _parse_output_string(self, output, debug=False):
         reader = csv.DictReader(io.StringIO(output), delimiter=",")
         if not reader.fieldnames:
             return

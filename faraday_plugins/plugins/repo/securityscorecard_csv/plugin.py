@@ -4,10 +4,11 @@ Copyright (C) 2013  Infobyte LLC (http://www.infobytesec.com/)
 See the file 'doc/LICENSE' for the license information
 """
 
-import sys
 import io
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 import csv
+
+MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
 
 
 __author__ = "Erodriguez"
@@ -35,8 +36,14 @@ class SecScoreCard(PluginCSVFormat):
         self.framework_version = "1.0.1"
 
     def parseOutputString(self, output):
+        previous_limit = csv.field_size_limit(MAX_CSV_FIELD_SIZE)
         try:
-            csv.field_size_limit(sys.maxsize)
+            return self._parse_output_string(output)
+        finally:
+            csv.field_size_limit(previous_limit)
+
+    def _parse_output_string(self, output):
+        try:
             print(str(output))
             csv_file = io.StringIO(output)
             reader = csv.DictReader(csv_file, delimiter=",")
