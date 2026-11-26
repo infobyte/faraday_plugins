@@ -6,6 +6,7 @@ See the file 'doc/LICENSE' for the license information
 import csv
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginBase
+from faraday_plugins.plugins.repo.faraday_csv.plugin import safe_csv_rows
 
 
 def calculate_severity(number):
@@ -30,7 +31,7 @@ class Ip360Parser:
     def parse(self):
 
         result = []
-        for row in self.csv_reader:
+        for row in safe_csv_rows(self.csv_reader):
 
             host = {
                 "name": row.get("IP"),

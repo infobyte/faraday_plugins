@@ -7,10 +7,45 @@ See the file 'doc/LICENSE' for the license information
 import sys
 import re
 import csv
+import logging
 from ast import literal_eval
 
 # Local application imports
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+
+
+CSV_ERRORS = (csv.Error, UnicodeDecodeError)
+
+
+def safe_literal_eval(value, default=None):
+    """literal_eval() that returns ``default`` if the value can't be parsed."""
+    try:
+        return literal_eval(value) if value else default
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return default
+
+
+def safe_fieldnames(reader, logger=None):
+    """Return the DictReader header, or None if it can't be read."""
+    try:
+        return reader.fieldnames
+    except CSV_ERRORS as e:
+        (logger or logging.getLogger(__name__)).error("Malformed CSV header: %s", e)
+        return None
+
+
+def safe_csv_rows(reader, logger=None):
+    """Yield the rows of a csv reader, stopping (and logging) on malformed data."""
+    iterator = iter(reader)
+    while True:
+        try:
+            row = next(iterator)
+        except StopIteration:
+            return
+        except CSV_ERRORS as e:
+            (logger or logging.getLogger(__name__)).error("Malformed CSV, remaining rows skipped: %s", e)
+            return
+        yield row
 
 
 class CSVParser:
@@ -73,7 +108,10 @@ class CSVParser:
         items = []
         csv.field_size_limit(sys.maxsize)
         reader = csv.DictReader(output, delimiter=',')
-        obj_to_import = self.check_objects_to_import(reader.fieldnames)
+        fieldnames = safe_fieldnames(reader, self.logger)
+        if fieldnames is None:
+            return items
+        obj_to_import = self.check_objects_to_import(fieldnames)
         if not obj_to_import:
             return items
 
@@ -81,7 +119,7 @@ class CSVParser:
             index = reader.fieldnames.index('ip')
             reader.fieldnames[index] = "target"
         custom_fields_names = self.get_custom_fields_names(reader.fieldnames)
-        for row in reader:
+        for row in safe_csv_rows(reader, self.logger):
             self.data = {
                 'row_with_service': False,
                 'row_with_vuln': False
@@ -180,7 +218,7 @@ class CSVParser:
 
             if item in row:
                 if item == "host_tags":
-                    self.data[item] = literal_eval(row[item] if row[item] else '[]')
+                    self.data[item] = safe_literal_eval(row[item], [])
                 else:
                     self.data[item] = row[item]
             else:
@@ -197,7 +235,7 @@ class CSVParser:
                         self.data[item] = "open"
                         continue
                 elif item == 'service_tags':
-                    self.data[item] = literal_eval(row[item])
+                    self.data[item] = safe_literal_eval(row[item], [])
                     continue
                 self.data[item] = row[item]
             else:
@@ -224,7 +262,7 @@ class CSVParser:
                     impact = re.match(r"impact_(\w+)", item).group(1)
                     impact_dict[impact] = True if row[item].capitalize() == "True" else False
                 elif item in ["refs", "policyviolations", "cve", "tags"]:
-                    self.data[item] = literal_eval(row[item] if row[item] else '[]')
+                    self.data[item] = safe_literal_eval(row[item], [])
                 elif "confirmed" in item:
                     self.data[item] = True if row[item].capitalize() == "True" else False
                 else:
