@@ -72,7 +72,12 @@ def build_refs(row):
 class Ip360Parser:
 
     def __init__(self, csv_content):
-        self.csv_content = StringIO(csv_content.decode('ascii', 'ignore'))
+        # processReport hands over text (PluginBase opens reports in text
+        # mode); callers of parseOutputString may still pass bytes.
+        if isinstance(csv_content, bytes):
+            csv_content = csv_content.decode("utf-8", "replace")
+        # A UTF-8 BOM would otherwise become part of the first header ("IP").
+        self.csv_content = StringIO(csv_content.lstrip("﻿"))
         self.csv_reader = csv.DictReader(self.csv_content, delimiter=',', quotechar='"')
 
     def parse(self):

@@ -238,3 +238,58 @@ def test_report_without_vulnerability_column_imports_nothing():
     report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
 
     assert _vuln_names(report.encode()) == {}
+
+
+def _process_report_file(tmp_path, content: bytes):
+    """Run a report file through processReport, the server and faraday-cli entry point."""
+    report_path = tmp_path / "ip360.csv"
+    report_path.write_bytes(content)
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.processReport(report_path)
+    return json.loads(plugin.get_json())["hosts"]
+
+
+def _host_summary(hosts):
+    return [
+        (host["ip"], service["port"], service["protocol"], vuln["name"], vuln["desc"], vuln["severity"])
+        for host in hosts
+        for service in host["services"]
+        for vuln in service["vulnerabilities"]
+    ]
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"], ids=["plain", "utf8_bom"])
+def test_process_report_imports_report_file(tmp_path, prefix):
+    hosts = _process_report_file(tmp_path, prefix + _csv("80/tcp", "abc/tcp"))
+
+    assert _host_summary(hosts) == [
+        ("10.0.0.1", 80, "tcp", "Vuln 0", "desc", "med"),
+        ("10.0.0.2", 0, "unknown", "Vuln 1", "desc", "med"),
+    ]
+
+
+def test_process_report_keeps_non_ascii_text(tmp_path):
+    report = (
+        ",".join(COLUMNS) + "\n"
+        "10.0.0.1,Linux,host,WORKGROUP,443/tcp,Certificado inválido,Descripción con ñ,fix,,,,,N/A,\n"
+    ).encode("utf-8")
+
+    hosts = _process_report_file(tmp_path, report)
+
+    assert _host_summary(hosts) == [
+        ("10.0.0.1", 443, "tcp", "Certificado inválido", "Descripción con ñ", "info"),
+    ]
+
+
+@pytest.mark.parametrize("content", [
+    "IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
+    "﻿IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
+    b"\xef\xbb\xbfIP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
+    b"IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\xff\n",
+], ids=["text", "text_bom", "bytes_bom", "bytes_invalid_utf8"])
+def test_parser_accepts_text_and_bytes(content):
+    [(host, _, service, vulnerability)] = Ip360Parser(content).parse()
+
+    assert host["name"] == "10.0.0.1"
+    assert service["port"] == "80/tcp"
+    assert vulnerability["name"].startswith("V")
