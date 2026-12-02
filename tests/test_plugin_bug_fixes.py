@@ -15,8 +15,10 @@ is caught immediately.
 import json
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
+from lxml import etree
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data" / "sandbox"
@@ -236,6 +238,224 @@ def test_fortify_standalone_fvdl(manager):
     rep = _parse(manager, "fortify", "fortify_fvdl_sample.fvdl")
     vulns = list(_flat_vulns(rep))
     assert len(vulns) == 2
+
+
+def _fortify_fpr_without_traces(tmp_path, instance_ids, suppressed_ids=()):
+    """Pack the sample FVDL as an ``.fpr``, dropping ``<Trace>`` from the
+    given vulnerabilities so they become malformed, and marking
+    ``suppressed_ids`` as suppressed in ``audit.xml``."""
+    fvdl = etree.parse(str(DATA / "fortify_fvdl_sample.fvdl"))
+    ns = {"f": "xmlns://www.fortifysoftware.com/schema/fvdl"}
+    for vuln in fvdl.iterfind(".//f:Vulnerability", ns):
+        if vuln.findtext("f:InstanceInfo/f:InstanceID", namespaces=ns) in instance_ids:
+            trace = vuln.find("f:AnalysisInfo/f:Unified/f:Trace", ns)
+            trace.getparent().remove(trace)
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", etree.tostring(fvdl, xml_declaration=True, encoding="UTF-8"))
+        if suppressed_ids:
+            issues = "".join(
+                f'<Issue instanceId="{iid}" suppressed="true"/>' for iid in suppressed_ids
+            )
+            zf.writestr(
+                "audit.xml",
+                f'<Audit xmlns="xmlns://www.fortify.com/schema/audit"><IssueList>{issues}</IssueList></Audit>',
+            )
+    return fpr
+
+
+def test_fortify_fpr_skips_malformed_vuln_and_keeps_valid_ones(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    plugin.processReport(_fortify_fpr_without_traces(tmp_path, {"LOG-001"}))
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert [v["external_id"] for v in vulns] == ["SQLI-001"]
+
+
+def test_fortify_fpr_with_every_vuln_malformed_fails_the_import(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    fpr = _fortify_fpr_without_traces(tmp_path, {"SQLI-001", "LOG-001"})
+    with pytest.raises(ValueError, match=r"no entry could be imported \(2 malformed\)"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_with_malformed_and_suppressed_vulns_reports_both(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    fpr = _fortify_fpr_without_traces(tmp_path, {"LOG-001"}, suppressed_ids=["SQLI-001"])
+    with pytest.raises(ValueError, match=r"no entry could be imported \(1 malformed, 1 suppressed\)"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_suppressed_vuln_is_not_imported(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    plugin.processReport(_fortify_fpr_without_traces(tmp_path, set(), suppressed_ids=["SQLI-001"]))
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert [v["external_id"] for v in vulns] == ["LOG-001"]
+
+
+def _fortify_member_size(fpr):
+    with ZipFile(fpr) as zf:
+        return zf.getinfo("audit.fvdl").file_size
+
+
+def test_fortify_fpr_member_over_size_limit_fails_the_import(tmp_path):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    limit = _fortify_member_size(fpr) - 1
+    plugin = PluginsManager(
+        hostname_resolution=False, fortify_max_zip_member_size=limit
+    ).get_plugin("fortify")
+    with pytest.raises(ValueError, match="'audit.fvdl' is .* over the .* byte limit"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_member_at_size_limit_is_imported(tmp_path):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    plugin = PluginsManager(
+        hostname_resolution=False, fortify_max_zip_member_size=_fortify_member_size(fpr)
+    ).get_plugin("fortify")
+    plugin.processReport(fpr)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
+
+
+@pytest.mark.parametrize("value", [0, -1, "100", 1.5, True])
+def test_fortify_rejects_invalid_max_zip_member_size(value):
+    with pytest.raises(ValueError, match="fortify_max_zip_member_size"):
+        PluginsManager(
+            hostname_resolution=False, fortify_max_zip_member_size=value
+        ).get_plugin("fortify")
+
+
+def test_fortify_fpr_with_malformed_member_xml_fails_the_import(tmp_path):
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", b"<FVDL><Vulnerabilities>")
+    with pytest.raises(etree.XMLSyntaxError):
+        PluginsManager(hostname_resolution=False).get_plugin("fortify").processReport(fpr)
+
+
+def test_fortify_fpr_member_over_default_size_limit_fails_the_import(tmp_path, monkeypatch):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    plugin_module = sys.modules[type(PluginsManager().get_plugin("fortify")).__module__]
+    monkeypatch.setattr(plugin_module, "MAX_ZIP_MEMBER_SIZE", _fortify_member_size(fpr) - 1)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(ValueError, match="'audit.fvdl' is .* over the .* byte limit"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_reference_child_without_namespace_is_imported(tmp_path):
+    """A ``<Reference>`` child with no namespace has no ``}`` in its tag."""
+    fvdl = (DATA / "fortify_fvdl_sample.fvdl").read_bytes().replace(
+        b"<Recommendations>Use parameterised queries.</Recommendations>",
+        b"<Recommendations>Use parameterised queries.</Recommendations>"
+        b'<References><Reference><Title xmlns="">t</Title></Reference></References>',
+    )
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(fpr)
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert len(vulns) == 2
+    sqli = next(v for v in vulns if v["external_id"] == "SQLI-001")
+    assert sqli["refs"] == [{"name": "Title: t", "type": "other"}]
+
+
+def test_fortify_fpr_deeply_nested_member_fails_the_import(tmp_path):
+    """libxml2 rejects XML nested deeper than its limit, so a depth bomb
+    fails the import with a parse error instead of exhausting resources."""
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", b"<FVDL>" + b"<a>" * 300 + b"</a>" * 300 + b"</FVDL>")
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(etree.XMLSyntaxError, match="[Dd]epth"):
+        plugin.processReport(fpr)
+    assert list(_flat_vulns(json.loads(plugin.get_json()))) == []
+
+
+def test_fortify_fpr_that_is_not_a_zip_fails_the_import(tmp_path):
+    fpr = tmp_path / "report.fpr"
+    fpr.write_bytes(b"this is not a zip archive")
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(ValueError, match="neither FVDL XML nor an FPR"):
+        plugin.processReport(fpr)
+
+
+def _with_external_entity(xml, secret_path, anchor, root):
+    """Declare an external entity pointing to ``secret_path`` and use it right
+    after ``anchor``."""
+    doctype = f'<!DOCTYPE {root} [<!ENTITY xxe SYSTEM "{secret_path.as_uri()}">]>'.encode()
+    declaration_end = xml.index(b"?>") + 2
+    xml = xml[:declaration_end] + doctype + xml[declaration_end:]
+    return xml.replace(anchor, anchor + b" &xxe;")
+
+
+@pytest.mark.parametrize("packaging", ["fpr", "fvdl"])
+def test_fortify_fvdl_does_not_resolve_external_entities(tmp_path, packaging):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("XXE-SECRET-MARKER")
+    fvdl = _with_external_entity(
+        (DATA / "fortify_fvdl_sample.fvdl").read_bytes(), secret,
+        b"Use parameterised queries.", "FVDL",
+    )
+    report = tmp_path / f"report.{packaging}"
+    if packaging == "fpr":
+        with ZipFile(report, "w") as zf:
+            zf.writestr("audit.fvdl", fvdl)
+    else:
+        report.write_bytes(fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(report)
+    output = plugin.get_json()
+    assert "XXE-SECRET-MARKER" not in output
+    assert len(list(_flat_vulns(json.loads(output)))) == 2
+
+
+def test_fortify_report_definition_does_not_resolve_external_entities(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("XXE-SECRET-MARKER")
+    sample = (DATA / "fortify_report_sample.xml").read_bytes()
+    abstract = sample[sample.index(b"<Abstract>") + len(b"<Abstract>"):sample.index(b"</Abstract>")]
+    xml = _with_external_entity(sample, secret, abstract, "ReportDefinition")
+    report = tmp_path / "report.xml"
+    report.write_bytes(xml)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(report)
+    output = plugin.get_json()
+    assert "XXE-SECRET-MARKER" not in output
+    assert len(list(_flat_vulns(json.loads(output)))) == 2
+
+
+XML_PREFIXES = {
+    "bom": b"\xef\xbb\xbf",
+    "newline": b"\n",
+    "whitespace": b" \t\r\n",
+    "bom_and_newline": b"\xef\xbb\xbf\r\n",
+}
+
+
+@pytest.mark.parametrize("packaging", ["fpr", "fvdl", "xml"])
+@pytest.mark.parametrize("prefix", XML_PREFIXES.values(), ids=XML_PREFIXES.keys())
+def test_fortify_fvdl_with_bom_or_leading_whitespace_is_imported(tmp_path, prefix, packaging):
+    fvdl = prefix + (DATA / "fortify_fvdl_sample.fvdl").read_bytes()
+    report = tmp_path / f"report.{packaging}"
+    if packaging == "fpr":
+        with ZipFile(report, "w") as zf:
+            zf.writestr("audit.fvdl", fvdl)
+    else:
+        report.write_bytes(fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    assert plugin.report_belongs_to(extension=f".{packaging}", report_path=str(report))
+    plugin.processReport(report)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
+
+
+@pytest.mark.parametrize("prefix", XML_PREFIXES.values(), ids=XML_PREFIXES.keys())
+def test_fortify_report_definition_with_bom_or_leading_whitespace_is_imported(tmp_path, prefix):
+    report = tmp_path / "report.xml"
+    report.write_bytes(prefix + (DATA / "fortify_report_sample.xml").read_bytes())
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    assert plugin.report_belongs_to(extension=".xml", report_path=str(report))
+    plugin.processReport(report)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
 
 
 def test_fortify_report_definition_xml(manager):

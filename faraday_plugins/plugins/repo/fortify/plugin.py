@@ -1,12 +1,46 @@
 import base64
+import codecs
 import io
 import re
 import html
-from zipfile import ZipFile
+import logging
+from zipfile import BadZipFile, ZipFile
 
 import html2text
 from lxml import objectify
 from faraday_plugins.plugins.plugin import PluginByExtension
+
+
+# Default cap for each XML member read from an .fpr. Override it with the
+# ``fortify_max_zip_member_size`` plugin option (bytes).
+MAX_ZIP_MEMBER_SIZE = 100 * 1024 * 1024
+
+# Bytes inspected to tell FVDL and ReportDefinition XML apart. Detection
+# (report_belongs_to) and parsing must use the same window.
+SNIFF_SIZE = 2048
+
+logger = logging.getLogger(__name__)
+
+
+def _strip_xml_prefix(data):
+    """Drop a UTF-8 BOM and leading whitespace, which some editors and
+    exporters add and which libxml2 rejects before the XML declaration."""
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8):]
+    return data.lstrip()
+
+
+def _parse_xml(data):
+    """Parse report XML without resolving entities or touching the network.
+
+    lxml before 5.0 resolves external entities by default, so a report could
+    pull local files into the imported vulns (XXE). A new parser per call,
+    since lxml parsers must not be shared between threads.
+    """
+    parser = objectify.makeparser(
+        remove_blank_text=True, resolve_entities=False, no_network=True
+    )
+    return objectify.fromstring(_strip_xml_prefix(data), parser)
 
 
 class FortifyPlugin(PluginByExtension):
@@ -21,6 +55,18 @@ class FortifyPlugin(PluginByExtension):
         self.plugin_version = "0.1.0"
         self.extension = [".fpr", ".fvdl", ".xml"]
         self.open_options = {"mode": "rb"}
+        self.max_zip_member_size = self._read_max_zip_member_size(kwargs)
+
+    @staticmethod
+    def _read_max_zip_member_size(kwargs):
+        value = kwargs.get("fortify_max_zip_member_size")
+        if value is None:
+            return MAX_ZIP_MEMBER_SIZE
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"fortify_max_zip_member_size must be a positive integer, got {value!r}"
+            )
+        return value
 
     # The .xml extension is shared by many other plugins (metasploit, nmap, etc.).
     # Only claim XML files that look like Fortify output (FVDL or Fortify Report).
@@ -33,7 +79,7 @@ class FortifyPlugin(PluginByExtension):
                 return False
             try:
                 with open(report_path, "rb") as f:
-                    head = f.read(2048)
+                    head = f.read(SNIFF_SIZE)
             except OSError:
                 return False
             return b"<FVDL" in head or (
@@ -94,9 +140,9 @@ class FortifyPlugin(PluginByExtension):
 
     def parseOutputString(self, output):
         # Pre-sniff: .fpr is a zip; .fvdl/ReportDefinition is XML.
-        head = output[:200] if isinstance(output, (bytes, bytearray)) else b""
+        head = output[:SNIFF_SIZE] if isinstance(output, (bytes, bytearray)) else b""
         if not head and isinstance(output, str):
-            head = output[:200].encode("utf-8", errors="replace")
+            head = output[:SNIFF_SIZE].encode("utf-8", errors="replace")
 
         # Standalone Fortify ReportDefinition XML (custom Fortify report exports
         # with <Issue iid=...> elements inside).
@@ -104,7 +150,7 @@ class FortifyPlugin(PluginByExtension):
             self._parse_report_xml(output)
             return True
 
-        fp = FortifyParser(output)
+        fp = FortifyParser(output, max_zip_member_size=self.max_zip_member_size)
         if fp.fvdl is not None:
             self._process_fvdl_vulns(fp)
         if fp.webinspect is not None:
@@ -120,7 +166,7 @@ class FortifyPlugin(PluginByExtension):
         """
         if isinstance(output, str):
             output = output.encode("utf-8")
-        root = objectify.fromstring(output)
+        root = _parse_xml(output)
         host_cache = {}
 
         # Severity is exposed as Folder ("Critical"/"High"/"Medium"/"Low")
@@ -185,7 +231,8 @@ class FortifyParser:
     Parser for fortify on demand
     """
 
-    def __init__(self, output):
+    def __init__(self, output, max_zip_member_size=MAX_ZIP_MEMBER_SIZE):
+        self.max_zip_member_size = max_zip_member_size
         self.vulns = {}
         self.sast_vulns = []
         self.hosts = {}
@@ -209,168 +256,217 @@ class FortifyParser:
     def _uncompress_fpr(self, output):
         if isinstance(output, str):
             output = output.encode("utf-8")
-        # Standalone .fvdl files are XML, not zip.
-        if output.startswith(b"<?xml") or output.startswith(b"<FVDL"):
-            self.fvdl = objectify.fromstring(output)
+        # Standalone .fvdl files are XML, not zip (a zip starts with "PK").
+        if _strip_xml_prefix(output).startswith(b"<"):
+            self.fvdl = _parse_xml(output)
             return
         try:
-            with ZipFile(io.BytesIO(output)) as fprcontent:
-                try:
-                    self.fvdl = objectify.fromstring(fprcontent.read('audit.fvdl'))
-                except KeyError:
-                    pass
-                try:
-                    self.webinspect = objectify.fromstring(fprcontent.read('webinspect.xml'))
-                except KeyError:
-                    pass
-                try:
-                    self.audit = objectify.fromstring(fprcontent.read('audit.xml'))
-                except KeyError:
-                    pass
-        except Exception:
-            # Not a valid fpr — leave fvdl/webinspect None and let caller skip.
-            pass
+            fprcontent = ZipFile(io.BytesIO(output))
+        except BadZipFile as e:
+            # Importing it as an empty scan would hide that nothing was read.
+            raise ValueError(
+                "Fortify report is neither FVDL XML nor an FPR (zip) file"
+            ) from e
+        # Errors reading a member (over the size cap, corrupt or malformed
+        # XML) propagate, so the import fails instead of looking empty.
+        with fprcontent:
+            self.fvdl = self._load_member(fprcontent, 'audit.fvdl')
+            self.webinspect = self._load_member(fprcontent, 'webinspect.xml')
+            self.audit = self._load_member(fprcontent, 'audit.xml')
+
+    def _load_member(self, zf, name):
+        try:
+            info = zf.getinfo(name)
+        except KeyError:
+            return None
+        if info.file_size > self.max_zip_member_size:
+            raise ValueError(
+                f"Fortify FPR member {name!r} is {info.file_size} bytes, over the "
+                f"{self.max_zip_member_size} byte limit (fortify_max_zip_member_size)"
+            )
+        return _parse_xml(zf.read(info))
+
+    @staticmethod
+    def _raise_if_nothing_parsed(failures, parsed_any, what, suppressed=0):
+        # Skipping malformed entries keeps the valid ones, but a report where
+        # no entry could be imported must not look like a successful empty
+        # scan. Suppressed entries are skipped on purpose, not malformed.
+        if failures and not parsed_any:
+            detail = f"{len(failures)} malformed"
+            if suppressed:
+                detail += f", {suppressed} suppressed"
+            raise ValueError(
+                f"Fortify {what}: no entry could be imported ({detail})"
+            ) from failures[-1]
 
     def _process_fvdl(self):
+        failures = []
+        suppressed = 0
         for vuln in self.fvdl.Vulnerabilities.iterchildren():
-
-            vulnID = vuln.InstanceInfo.InstanceID
-
-            if vulnID in self.suppressed:
-                continue
-
-            self.vulns[vulnID] = {}
-
-            # the last children of Primary (Entry tags) always contains vuln filename ,path and line
-            _last_entry = None
-            for _last_entry in vuln.AnalysisInfo.Unified.Trace.Primary.iterchildren():
-                pass
-
-            path = _last_entry.Node.SourceLocation.get('path')
-
-            self.vulns[vulnID]['host'] = path
-            self.vulns[vulnID]['name'] = "{} {}".format(vuln.ClassInfo.Type,
-                                                        getattr(vuln.ClassInfo, "Subtype", ""))
-            self.vulns[vulnID]['class'] = vuln.ClassInfo.ClassID
-            self.vulns[vulnID]['replacements'] = {}
-
-            self.vulns[vulnID]['severity'] = self.calculate_severity(vuln)
-
-            # placeholder for storing hosts ids when created in main plugin method
-            if path not in self.hosts.keys():
-                self.hosts[path] = None
-
-            if vuln.ClassInfo.ClassID not in self.vuln_classes:
-                self.vuln_classes.append(vuln.ClassInfo.ClassID)
-
-            # fortify bug that when it has no replacements, shows blank in fortify dashboard
-            if not hasattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions"):
-                self.vulns[vulnID]['replacements'] = None
-                continue
-
             try:
-                getattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions")
+                parsed = self._parse_fvdl_vuln(vuln)
+            except Exception as e:
+                logger.warning("Skipping malformed Fortify vulnerability: %s", e)
+                failures.append(e)
+                continue
+            if parsed is None:
+                suppressed += 1
+                continue
+            vulnID, vuln_entry, path, class_id = parsed
+            # Commit only fully parsed vulns, so a failure never leaves a
+            # half-built entry or an orphan host behind.
+            self.vulns[vulnID] = vuln_entry
+            if path not in self.hosts.keys():
+                # placeholder for storing hosts ids when created in main plugin method
+                self.hosts[path] = None
+            if class_id not in self.vuln_classes:
+                self.vuln_classes.append(class_id)
+        self._raise_if_nothing_parsed(failures, bool(self.vulns), "FVDL", suppressed)
 
-                for repl in vuln.AnalysisInfo.Unified.ReplacementDefinitions.iterchildren(
-                        tag="{xmlns://www.fortifysoftware.com/schema/fvdl}Def"):
+    def _parse_fvdl_vuln(self, vuln):
+        vulnID = vuln.InstanceInfo.InstanceID
 
-                    repl_val = repl.get('key')
-                    if repl.get('link'):
-                        repl_val = repl.get('link')
+        if vulnID in self.suppressed:
+            return None
 
-                    self.vulns[vulnID]['replacements'][repl_val] = repl.get('value')
-            except AttributeError:
-                self.vulns[vulnID]['replacements'] = None
+        # the last children of Primary (Entry tags) always contains vuln filename ,path and line
+        _last_entry = None
+        for _last_entry in vuln.AnalysisInfo.Unified.Trace.Primary.iterchildren():
+            pass
+
+        path = _last_entry.Node.SourceLocation.get('path')
+        class_id = vuln.ClassInfo.ClassID
+
+        vuln_entry = {
+            'host': path,
+            'name': "{} {}".format(vuln.ClassInfo.Type, getattr(vuln.ClassInfo, "Subtype", "")),
+            'class': class_id,
+            'replacements': {},
+            'severity': self.calculate_severity(vuln),
+        }
+
+        # fortify bug that when it has no replacements, shows blank in fortify dashboard
+        if not hasattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions"):
+            vuln_entry['replacements'] = None
+            return vulnID, vuln_entry, path, class_id
+
+        try:
+            for repl in vuln.AnalysisInfo.Unified.ReplacementDefinitions.iterchildren(
+                    tag="{xmlns://www.fortifysoftware.com/schema/fvdl}Def"):
+
+                repl_val = repl.get('key')
+                if repl.get('link'):
+                    repl_val = repl.get('link')
+
+                vuln_entry['replacements'][repl_val] = repl.get('value')
+        except AttributeError:
+            vuln_entry['replacements'] = None
+        return vulnID, vuln_entry, path, class_id
 
     def _process_webinspect(self):
+        failures = []
         for session in self.webinspect.getchildren():
-            hostname = session.Host.text
-            port = session.Port.text
-            service_data = {}
-            if port:
-                service_data['port'] = port
+            try:
+                session_vulns = self._parse_webinspect_session(session)
+            except Exception as e:
+                logger.warning("Skipping malformed WebInspect session: %s", e)
+                failures.append(e)
+                continue
+            # Commit per session, so a failure halfway through a session
+            # never leaves part of its issues behind.
+            self.sast_vulns.extend(session_vulns)
+        self._raise_if_nothing_parsed(failures, bool(self.sast_vulns), "WebInspect")
 
-            path = session.Request.Path.text
-            query = session.Request.FullQuery.text
-            method = session.Request.Method.text
-            request = ''
-            if session.RawRequest.text:
-                request = base64.b64decode(session.RawRequest.text)
-            response = ''
-            if session.RawResponse.text:
-                response = base64.b64decode(session.RawResponse.text)
-            status_code = session.Response.StatusCode.text
+    def _parse_webinspect_session(self, session):
+        session_vulns = []
+        hostname = session.Host.text
+        port = session.Port.text
+        service_data = {}
+        if port:
+            service_data['port'] = port
 
-            for issues in session.Issues:
-                for issue_data in issues.getchildren():
-                    params = ''
-                    check_type = issue_data.CheckTypeID
-                    if check_type.text.lower() != 'vulnerability':
-                        # TODO: when plugins accept tags, we should this as a tag.
-                        pass
-                    name = issue_data.Name.text
-                    external_id = issue_data.VulnerabilityID.text
-                    faraday_severities = {
-                        0: 'info',
-                        1: 'low',
-                        2: 'med',
-                        3: 'high',
-                        4: 'critical'
-                    }
-                    severity = faraday_severities[issue_data.Severity]
-                    references = []
-                    try:
-                        classifications = issue_data.Classifications.getchildren()
-                    except AttributeError:
-                        classifications = []
+        path = session.Request.Path.text
+        query = session.Request.FullQuery.text
+        method = session.Request.Method.text
+        request = b''
+        if session.RawRequest.text:
+            request = base64.b64decode(session.RawRequest.text)
+        response = ''
+        if session.RawResponse.text:
+            response = base64.b64decode(session.RawResponse.text)
+        status_code = session.Response.StatusCode.text
 
-                    for classification in classifications:
-                        references.append(classification.text)
+        for issues in session.Issues:
+            for issue_data in issues.getchildren():
+                params = ''
+                check_type = issue_data.CheckTypeID
+                if check_type.text.lower() != 'vulnerability':
+                    # TODO: when plugins accept tags, we should this as a tag.
+                    pass
+                name = issue_data.Name.text
+                external_id = issue_data.VulnerabilityID.text
+                faraday_severities = {
+                    0: 'info',
+                    1: 'low',
+                    2: 'med',
+                    3: 'high',
+                    4: 'critical'
+                }
+                severity = faraday_severities[issue_data.Severity]
+                references = []
+                try:
+                    classifications = issue_data.Classifications.getchildren()
+                except AttributeError:
+                    classifications = []
 
-                    # Build description
-                    description = ''
-                    for report_section in issue_data.findall('./ReportSection'):
-                        description += f'{report_section.Name.text} \n'
-                        description += f'{report_section.SectionText.text} \n'
-                    description += f'{issue_data.get("id")} \n'
+                for classification in classifications:
+                    references.append(classification.text)
 
-                    h = html2text.HTML2Text()
-                    description = h.handle(description)
+                # Build description
+                description = ''
+                for report_section in issue_data.findall('./ReportSection'):
+                    description += f'{report_section.Name.text} \n'
+                    description += f'{report_section.SectionText.text} \n'
+                description += f'{issue_data.get("id")} \n'
 
-                    for repro_step in issue_data.findall('./ReproSteps'):
-                        step = repro_step.ReproStep
+                h = html2text.HTML2Text()
+                description = h.handle(description)
 
-                        if step is not None:
-                            try:
-                                params = step.PostParams.text
-                            except AttributeError:
-                                pass
+                for repro_step in issue_data.findall('./ReproSteps'):
+                    step = repro_step.ReproStep
 
-                        if not hostname:
-                            # This seems to be a mobile app
-                            hostname = session.URL.text
+                    if step is not None:
+                        try:
+                            params = step.PostParams.text
+                        except AttributeError:
+                            pass
 
-                        if not port:
-                            service_data['name'] = step.Url.text
-                            service_data['port'] = step.sourceline
+                    if not hostname:
+                        # This seems to be a mobile app
+                        hostname = session.URL.text
 
-                        self.sast_vulns.append({
-                            "host": hostname,
-                            "severity": severity,
-                            "service": service_data,
-                            "name": name,
-                            "description": description,
-                            "external_id": external_id,
-                            "references": references,
-                            "method": method,
-                            "query": query,
-                            "response": response,
-                            "request": request.decode('utf-8'),
-                            "path": path,
-                            "params": params,
-                            "status_code": status_code,
-                            "website": session.URL.text
-                        })
+                    if not port:
+                        service_data['name'] = step.Url.text
+                        service_data['port'] = step.sourceline
+
+                    session_vulns.append({
+                        "host": hostname,
+                        "severity": severity,
+                        "service": service_data,
+                        "name": name,
+                        "description": description,
+                        "external_id": external_id,
+                        "references": references,
+                        "method": method,
+                        "query": query,
+                        "response": response,
+                        "request": request.decode('utf-8'),
+                        "path": path,
+                        "params": params,
+                        "status_code": status_code,
+                        "website": session.URL.text
+                    })
+        return session_vulns
 
     def _extract_vulns(self):
         # make list of false positives
@@ -475,7 +571,7 @@ class FortifyParser:
                 references_elements = description.References.getchildren()
                 for reference in references_elements:
                     for children in reference.getchildren():
-                        name = children.tag.split("}")[1]
+                        name = children.tag.rsplit("}", 1)[-1]
                         value = children.text
                         references.append(f"{name}: {value}")
             self.descriptions[description.get("classID")]['references'] = references
