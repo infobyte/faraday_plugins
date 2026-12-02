@@ -74,6 +74,11 @@ class Ip360Parser:
 
         result = []
         for row in self.csv_reader:
+            vuln_name = (row.get("Vulnerability") or "").strip()
+            if not vuln_name:
+                # Rows without a vulnerability name (blank cell, missing
+                # column or truncated row) cannot become a Faraday vuln.
+                continue
 
             host = {
                 "name": row.get("IP"),
@@ -89,7 +94,7 @@ class Ip360Parser:
             service = {"port": row.get("Port")}
 
             vulnerability = {
-                "name": row.get("Vulnerability"),
+                "name": vuln_name,
                 "description": row.get("Description"),
                 "resolution": row.get("Remediation"),
                 "ref": build_refs(row),

@@ -132,3 +132,33 @@ def test_row_shorter_than_header_imports_with_available_refs():
     ).encode()
 
     assert _vulns(report) == {"10.0.0.1": [("info", ["CVE-2020-0001", "Vuln ID: 7"])]}
+
+
+def _vuln_names(report_bytes):
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(report_bytes)
+    report = json.loads(plugin.get_json())
+    return {
+        host["ip"]: [vuln["name"] for service in host["services"] for vuln in service["vulnerabilities"]]
+        for host in report["hosts"]
+    }
+
+
+def test_rows_without_vulnerability_name_are_skipped():
+    report = (
+        ",".join(COLUMNS) + "\n"
+        "10.0.0.1,Linux,host,WORKGROUP,80/tcp, Kept vuln \t,desc,fix,CVE-2020-0001,1,2,3,5.0,5.0\n"
+        "10.0.0.2,Linux,host,WORKGROUP,80/tcp,,desc,fix,CVE-2020-0001,1,2,3,5.0,5.0\n"
+        "10.0.0.3,Linux,host,WORKGROUP,80/tcp,  \t ,desc,fix,CVE-2020-0001,1,2,3,5.0,5.0\n"
+        "10.0.0.4,Linux,host,WORKGROUP,22/tcp\n"
+    ).encode()
+
+    assert _vuln_names(report) == {"10.0.0.1": ["Kept vuln"]}
+
+
+def test_report_without_vulnerability_column_imports_nothing():
+    lines = _csv("80/tcp", "22/tcp").decode().splitlines()
+    kept = [index for index, column in enumerate(lines[0].split(",")) if column != "Vulnerability"]
+    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
+
+    assert _vuln_names(report.encode()) == {}
