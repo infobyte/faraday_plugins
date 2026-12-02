@@ -43,53 +43,41 @@ class SecScoreCard(PluginCSVFormat):
             csv.field_size_limit(previous_limit)
 
     def _parse_output_string(self, output):
-        try:
-            print(str(output))
-            csv_file = io.StringIO(output)
-            reader = csv.DictReader(csv_file, delimiter=",")
-            for row in reader:
-                path = row.get("IP ADDRESSES")
-                if not path:
-                    path = row.get("FINAL URL")
-                if not path:
-                    path = row.get("HOSTNAME", "")
-                if not path:
-                    continue
+        reader = csv.DictReader(io.StringIO(output), delimiter=",")
+        for row in reader:
+            path = row.get("IP ADDRESSES")
+            if not path:
+                path = row.get("FINAL URL")
+            if not path:
+                path = row.get("HOSTNAME", "")
+            if not path:
+                continue
 
-                # Skip if HOSTNAME is empty or not a valid IP
-                hostname = row.get("HOSTNAME", "")
+            hostname = row.get("HOSTNAME", "")
+            name = row.get("ISSUE TYPE TITLE", "")
 
-                name = row.get("ISSUE TYPE TITLE", "")
+            references = []
+            cve = row.get("CVE", "")
+            if cve:
+                references.append(cve)
 
-                # Handle references
-                references = []
-                cve = row.get("CVE", "")
-                if cve:
-                    references.append(cve)
+            desc = row.get("DESCRIPTION", "")
 
-                # Handle description
-                desc = row.get("DESCRIPTION", "")
-
-                # Create host and vulnerability
-                h_id = self.createAndAddHost(
-                    name=path,
-                    hostnames=hostname,
-                )
-                self.createAndAddVulnToHost(
-                    host_id=h_id,
-                    name=name,
-                    desc=desc,
-                    resolution=str(row.get("ISSUE RECOMMENDATION", "")),
-                    external_id=str(row.get("ISSUE ID", "")),
-                    cve=str(cve),
-                    severity=str(row.get("ISSUE TYPE SEVERITY", "")),
-                    ref=references,
-                    data=str(row.get("DATA", "")),
-                )
-
-        except Exception as e:
-            print(f"Error parsing output: {str(e)}")
-            return None
+            h_id = self.createAndAddHost(
+                name=path,
+                hostnames=hostname,
+            )
+            self.createAndAddVulnToHost(
+                host_id=h_id,
+                name=name,
+                desc=desc,
+                resolution=str(row.get("ISSUE RECOMMENDATION", "")),
+                external_id=str(row.get("ISSUE ID", "")),
+                cve=str(cve),
+                severity=str(row.get("ISSUE TYPE SEVERITY", "")),
+                ref=references,
+                data=str(row.get("DATA", "")),
+            )
 
 
 def createPlugin(*args, **kargs):
