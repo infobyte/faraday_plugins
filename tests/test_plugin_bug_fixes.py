@@ -240,9 +240,10 @@ def test_fortify_standalone_fvdl(manager):
     assert len(vulns) == 2
 
 
-def _fortify_fpr_without_traces(tmp_path, instance_ids):
+def _fortify_fpr_without_traces(tmp_path, instance_ids, suppressed_ids=()):
     """Pack the sample FVDL as an ``.fpr``, dropping ``<Trace>`` from the
-    given vulnerabilities so they become malformed."""
+    given vulnerabilities so they become malformed, and marking
+    ``suppressed_ids`` as suppressed in ``audit.xml``."""
     fvdl = etree.parse(str(DATA / "fortify_fvdl_sample.fvdl"))
     ns = {"f": "xmlns://www.fortifysoftware.com/schema/fvdl"}
     for vuln in fvdl.iterfind(".//f:Vulnerability", ns):
@@ -252,6 +253,14 @@ def _fortify_fpr_without_traces(tmp_path, instance_ids):
     fpr = tmp_path / "report.fpr"
     with ZipFile(fpr, "w") as zf:
         zf.writestr("audit.fvdl", etree.tostring(fvdl, xml_declaration=True, encoding="UTF-8"))
+        if suppressed_ids:
+            issues = "".join(
+                f'<Issue instanceId="{iid}" suppressed="true"/>' for iid in suppressed_ids
+            )
+            zf.writestr(
+                "audit.xml",
+                f'<Audit xmlns="xmlns://www.fortify.com/schema/audit"><IssueList>{issues}</IssueList></Audit>',
+            )
     return fpr
 
 
@@ -265,8 +274,22 @@ def test_fortify_fpr_skips_malformed_vuln_and_keeps_valid_ones(manager, tmp_path
 def test_fortify_fpr_with_every_vuln_malformed_fails_the_import(manager, tmp_path):
     plugin = manager.get_plugin("fortify")
     fpr = _fortify_fpr_without_traces(tmp_path, {"SQLI-001", "LOG-001"})
-    with pytest.raises(ValueError, match="all 2 entries are malformed"):
+    with pytest.raises(ValueError, match=r"no entry could be imported \(2 malformed\)"):
         plugin.processReport(fpr)
+
+
+def test_fortify_fpr_with_malformed_and_suppressed_vulns_reports_both(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    fpr = _fortify_fpr_without_traces(tmp_path, {"LOG-001"}, suppressed_ids=["SQLI-001"])
+    with pytest.raises(ValueError, match=r"no entry could be imported \(1 malformed, 1 suppressed\)"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_suppressed_vuln_is_not_imported(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    plugin.processReport(_fortify_fpr_without_traces(tmp_path, set(), suppressed_ids=["SQLI-001"]))
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert [v["external_id"] for v in vulns] == ["LOG-001"]
 
 
 def _fortify_member_size(fpr):

@@ -261,16 +261,21 @@ class FortifyParser:
         return objectify.fromstring(zf.read(info))
 
     @staticmethod
-    def _raise_if_nothing_parsed(failures, parsed_any, what):
+    def _raise_if_nothing_parsed(failures, parsed_any, what, suppressed=0):
         # Skipping malformed entries keeps the valid ones, but a report where
-        # every entry failed must not be imported as a successful empty scan.
+        # no entry could be imported must not look like a successful empty
+        # scan. Suppressed entries are skipped on purpose, not malformed.
         if failures and not parsed_any:
+            detail = f"{len(failures)} malformed"
+            if suppressed:
+                detail += f", {suppressed} suppressed"
             raise ValueError(
-                f"Fortify {what}: all {len(failures)} entries are malformed"
+                f"Fortify {what}: no entry could be imported ({detail})"
             ) from failures[-1]
 
     def _process_fvdl(self):
         failures = []
+        suppressed = 0
         for vuln in self.fvdl.Vulnerabilities.iterchildren():
             try:
                 parsed = self._parse_fvdl_vuln(vuln)
@@ -279,6 +284,7 @@ class FortifyParser:
                 failures.append(e)
                 continue
             if parsed is None:
+                suppressed += 1
                 continue
             vulnID, vuln_entry, path, class_id = parsed
             # Commit only fully parsed vulns, so a failure never leaves a
@@ -289,7 +295,7 @@ class FortifyParser:
                 self.hosts[path] = None
             if class_id not in self.vuln_classes:
                 self.vuln_classes.append(class_id)
-        self._raise_if_nothing_parsed(failures, bool(self.vulns), "FVDL")
+        self._raise_if_nothing_parsed(failures, bool(self.vulns), "FVDL", suppressed)
 
     def _parse_fvdl_vuln(self, vuln):
         vulnID = vuln.InstanceInfo.InstanceID
