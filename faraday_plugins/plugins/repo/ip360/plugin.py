@@ -38,6 +38,32 @@ def parse_port(port_value):
     return port, protocol or "unknown"
 
 
+LABELED_REF_COLUMNS = (
+    ("Vuln ID", "Vulnerability ID"),
+    ("Risk", "Risk"),
+    ("Skill", "Skill"),
+    ("CVSS V2", "CVSS V2"),
+    ("CVSS V3", "CVSS V3"),
+)
+
+
+def build_refs(row):
+    """Build the reference list from a CSV row, skipping missing or empty cells.
+
+    ``csv.DictReader`` yields None for columns absent from the header and for
+    trailing cells of a row shorter than the header.
+    """
+    refs = []
+    cve = (row.get("CVE") or "").strip()
+    if cve:
+        refs.append(cve)
+    for label, column in LABELED_REF_COLUMNS:
+        value = (row.get(column) or "").strip()
+        if value:
+            refs.append(f"{label}: {value}")
+    return refs
+
+
 class Ip360Parser:
 
     def __init__(self, csv_content):
@@ -66,13 +92,7 @@ class Ip360Parser:
                 "name": row.get("Vulnerability"),
                 "description": row.get("Description"),
                 "resolution": row.get("Remediation"),
-                "ref": [
-                    row.get("CVE"),
-                    "Vuln ID: " + row.get("Vulnerability ID"),
-                    "Risk: " + row.get("Risk"),
-                    "Skill: " + row.get("Skill"),
-                    "CVSS V2: " + row.get("CVSS V2"),
-                    "CVSS V3: " + row.get("CVSS V3")],
+                "ref": build_refs(row),
                 "severity": row.get("CVSS V2")
             }
 

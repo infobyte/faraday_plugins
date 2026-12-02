@@ -5,7 +5,7 @@ import json
 import pytest
 
 from faraday_plugins.plugins.manager import PluginsManager
-from faraday_plugins.plugins.repo.ip360.plugin import parse_port
+from faraday_plugins.plugins.repo.ip360.plugin import build_refs, parse_port
 
 COLUMNS = [
     "IP", "OS", "NetBIOS Name", "NetBIOS Domain", "Port", "Vulnerability",
@@ -69,3 +69,66 @@ def test_malformed_port_cells_import_as_port_zero():
         (22, "tcp"),
         (8080, "unknown"),
     ]
+
+
+def _vulns(report_bytes):
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(report_bytes)
+    report = json.loads(plugin.get_json())
+    return {
+        host["ip"]: [
+            (vuln["severity"], sorted(ref["name"] for ref in vuln["refs"]))
+            for service in host["services"]
+            for vuln in service["vulnerabilities"]
+        ]
+        for host in report["hosts"]
+    }
+
+
+def test_build_refs_labels_every_present_column():
+    row = {
+        "CVE": "CVE-2020-0001", "Vulnerability ID": "1", "Risk": "2", "Skill": "3",
+        "CVSS V2": "5.0", "CVSS V3": "6.1",
+    }
+
+    assert build_refs(row) == [
+        "CVE-2020-0001", "Vuln ID: 1", "Risk: 2", "Skill: 3", "CVSS V2: 5.0", "CVSS V3: 6.1",
+    ]
+
+
+def test_build_refs_skips_missing_none_and_blank_cells():
+    row = {"CVE": " ", "Vulnerability ID": None, "Risk": "", "Skill": "\t3 ", "CVSS V3": "6.1"}
+
+    assert build_refs(row) == ["Skill: 3", "CVSS V3: 6.1"]
+
+
+FULL_REFS = {
+    "CVE": "CVE-2020-0001", "Vulnerability ID": "Vuln ID: 1", "Risk": "Risk: 2",
+    "Skill": "Skill: 3", "CVSS V2": "CVSS V2: 5.0", "CVSS V3": "CVSS V3: 5.0",
+}
+
+
+@pytest.mark.parametrize("missing_column, severity", [
+    ("CVSS V2", "info"),
+    ("CVSS V3", "med"),
+    ("Skill", "med"),
+    ("Risk", "med"),
+    ("Vulnerability ID", "med"),
+    ("CVE", "med"),
+])
+def test_report_without_a_ref_column_imports_the_vuln(missing_column, severity):
+    lines = _csv("80/tcp").decode().splitlines()
+    kept = [index for index, column in enumerate(lines[0].split(",")) if column != missing_column]
+    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
+
+    expected_refs = sorted(ref for column, ref in FULL_REFS.items() if column != missing_column)
+    assert _vulns(report.encode()) == {"10.0.0.1": [(severity, expected_refs)]}
+
+
+def test_row_shorter_than_header_imports_with_available_refs():
+    report = (
+        ",".join(COLUMNS) + "\n"
+        "10.0.0.1,Linux,host,WORKGROUP,80/tcp,Vuln,desc,fix,CVE-2020-0001,7\n"
+    ).encode()
+
+    assert _vulns(report) == {"10.0.0.1": [("info", ["CVE-2020-0001", "Vuln ID: 7"])]}
