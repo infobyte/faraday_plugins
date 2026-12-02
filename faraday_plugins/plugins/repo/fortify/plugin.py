@@ -1,4 +1,5 @@
 import base64
+import codecs
 import io
 import re
 import html
@@ -21,6 +22,14 @@ SNIFF_SIZE = 2048
 logger = logging.getLogger(__name__)
 
 
+def _strip_xml_prefix(data):
+    """Drop a UTF-8 BOM and leading whitespace, which some editors and
+    exporters add and which libxml2 rejects before the XML declaration."""
+    if data.startswith(codecs.BOM_UTF8):
+        data = data[len(codecs.BOM_UTF8):]
+    return data.lstrip()
+
+
 def _parse_xml(data):
     """Parse report XML without resolving entities or touching the network.
 
@@ -31,7 +40,7 @@ def _parse_xml(data):
     parser = objectify.makeparser(
         remove_blank_text=True, resolve_entities=False, no_network=True
     )
-    return objectify.fromstring(data, parser)
+    return objectify.fromstring(_strip_xml_prefix(data), parser)
 
 
 class FortifyPlugin(PluginByExtension):
@@ -247,8 +256,8 @@ class FortifyParser:
     def _uncompress_fpr(self, output):
         if isinstance(output, str):
             output = output.encode("utf-8")
-        # Standalone .fvdl files are XML, not zip.
-        if output.startswith(b"<?xml") or output.startswith(b"<FVDL"):
+        # Standalone .fvdl files are XML, not zip (a zip starts with "PK").
+        if _strip_xml_prefix(output).startswith(b"<"):
             self.fvdl = _parse_xml(output)
             return
         try:

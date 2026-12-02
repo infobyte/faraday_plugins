@@ -424,6 +424,40 @@ def test_fortify_report_definition_does_not_resolve_external_entities(tmp_path):
     assert len(list(_flat_vulns(json.loads(output)))) == 2
 
 
+XML_PREFIXES = {
+    "bom": b"\xef\xbb\xbf",
+    "newline": b"\n",
+    "whitespace": b" \t\r\n",
+    "bom_and_newline": b"\xef\xbb\xbf\r\n",
+}
+
+
+@pytest.mark.parametrize("packaging", ["fpr", "fvdl", "xml"])
+@pytest.mark.parametrize("prefix", XML_PREFIXES.values(), ids=XML_PREFIXES.keys())
+def test_fortify_fvdl_with_bom_or_leading_whitespace_is_imported(tmp_path, prefix, packaging):
+    fvdl = prefix + (DATA / "fortify_fvdl_sample.fvdl").read_bytes()
+    report = tmp_path / f"report.{packaging}"
+    if packaging == "fpr":
+        with ZipFile(report, "w") as zf:
+            zf.writestr("audit.fvdl", fvdl)
+    else:
+        report.write_bytes(fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    assert plugin.report_belongs_to(extension=f".{packaging}", report_path=str(report))
+    plugin.processReport(report)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
+
+
+@pytest.mark.parametrize("prefix", XML_PREFIXES.values(), ids=XML_PREFIXES.keys())
+def test_fortify_report_definition_with_bom_or_leading_whitespace_is_imported(tmp_path, prefix):
+    report = tmp_path / "report.xml"
+    report.write_bytes(prefix + (DATA / "fortify_report_sample.xml").read_bytes())
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    assert plugin.report_belongs_to(extension=".xml", report_path=str(report))
+    plugin.processReport(report)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
+
+
 def test_fortify_report_definition_xml(manager):
     """Fortify SCA's ``ReportDefinition`` XML carries Issue elements."""
     rep = _parse(manager, "fortify", "fortify_report_sample.xml")
