@@ -30,15 +30,39 @@ def _csv(*ports, cvss_v2="5.0"):
     return buffer.getvalue().encode()
 
 
-def _services(*ports):
+def _without_column(report_bytes, dropped):
+    lines = report_bytes.decode().splitlines()
+    kept = [index for index, column in enumerate(lines[0].split(",")) if column != dropped]
+    return "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines).encode()
+
+
+def _hosts(report_bytes):
     plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(_csv(*ports))
-    report = json.loads(plugin.get_json())
+    plugin.parseOutputString(report_bytes)
+    return json.loads(plugin.get_json())["hosts"]
+
+
+def _vulns_by_ip(report_bytes, summarize):
+    return {
+        host["ip"]: [summarize(vuln) for service in host["services"] for vuln in service["vulnerabilities"]]
+        for host in _hosts(report_bytes)
+    }
+
+
+def _services(*ports):
     return [
         (service["port"], service["protocol"])
-        for host in sorted(report["hosts"], key=lambda h: h["ip"])
+        for host in sorted(_hosts(_csv(*ports)), key=lambda h: h["ip"])
         for service in host["services"]
     ]
+
+
+def _vulns(report_bytes):
+    return _vulns_by_ip(report_bytes, lambda vuln: (vuln["severity"], sorted(ref["name"] for ref in vuln["refs"])))
+
+
+def _vuln_names(report_bytes):
+    return _vulns_by_ip(report_bytes, lambda vuln: vuln["name"])
 
 
 @pytest.mark.parametrize("port_value, expected", [
@@ -92,9 +116,7 @@ def test_field_longer_than_csv_default_limit_imports_and_restores_limit():
     })
     previous_limit = csv.field_size_limit()
 
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(buffer.getvalue().encode())
-    [host] = json.loads(plugin.get_json())["hosts"]
+    [host] = _hosts(buffer.getvalue().encode())
 
     assert [v["desc"] for v in host["services"][0]["vulnerabilities"]] == [description]
     assert csv.field_size_limit() == previous_limit
@@ -117,13 +139,7 @@ def test_csv_limit_is_restored_when_reading_fails(monkeypatch):
 
 
 def test_report_without_port_column_imports_services_as_port_zero():
-    lines = _csv("80/tcp").decode().splitlines()
-    kept = [index for index, column in enumerate(lines[0].split(",")) if column != "Port"]
-    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
-
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(report.encode())
-    [host] = json.loads(plugin.get_json())["hosts"]
+    [host] = _hosts(_without_column(_csv("80/tcp"), "Port"))
 
     assert [(s["port"], s["protocol"]) for s in host["services"]] == [(0, "unknown")]
     assert len(host["services"][0]["vulnerabilities"]) == 1
@@ -140,25 +156,9 @@ def test_report_without_port_column_imports_services_as_port_zero():
     ("-1", "info"),
 ])
 def test_cvss_v2_maps_to_severity(cvss_v2, severity):
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(_csv("80/tcp", cvss_v2=cvss_v2))
-    [host] = json.loads(plugin.get_json())["hosts"]
+    [host] = _hosts(_csv("80/tcp", cvss_v2=cvss_v2))
 
     assert [v["severity"] for v in host["services"][0]["vulnerabilities"]] == [severity]
-
-
-def _vulns(report_bytes):
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(report_bytes)
-    report = json.loads(plugin.get_json())
-    return {
-        host["ip"]: [
-            (vuln["severity"], sorted(ref["name"] for ref in vuln["refs"]))
-            for service in host["services"]
-            for vuln in service["vulnerabilities"]
-        ]
-        for host in report["hosts"]
-    }
 
 
 def test_build_refs_labels_every_present_column():
@@ -193,12 +193,10 @@ FULL_REFS = {
     ("CVE", "med"),
 ])
 def test_report_without_a_ref_column_imports_the_vuln(missing_column, severity):
-    lines = _csv("80/tcp").decode().splitlines()
-    kept = [index for index, column in enumerate(lines[0].split(",")) if column != missing_column]
-    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
+    report = _without_column(_csv("80/tcp"), missing_column)
 
     expected_refs = sorted(ref for column, ref in FULL_REFS.items() if column != missing_column)
-    assert _vulns(report.encode()) == {"10.0.0.1": [(severity, expected_refs)]}
+    assert _vulns(report) == {"10.0.0.1": [(severity, expected_refs)]}
 
 
 def test_row_shorter_than_header_imports_with_available_refs():
@@ -208,16 +206,6 @@ def test_row_shorter_than_header_imports_with_available_refs():
     ).encode()
 
     assert _vulns(report) == {"10.0.0.1": [("info", ["CVE-2020-0001", "Vuln ID: 7"])]}
-
-
-def _vuln_names(report_bytes):
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(report_bytes)
-    report = json.loads(plugin.get_json())
-    return {
-        host["ip"]: [vuln["name"] for service in host["services"] for vuln in service["vulnerabilities"]]
-        for host in report["hosts"]
-    }
 
 
 def test_rows_without_vulnerability_name_are_skipped():
@@ -232,21 +220,9 @@ def test_rows_without_vulnerability_name_are_skipped():
     assert _vuln_names(report) == {"10.0.0.1": ["Kept vuln"]}
 
 
-def _without_column(report_bytes, dropped):
-    lines = report_bytes.decode().splitlines()
-    kept = [index for index, column in enumerate(lines[0].split(",")) if column != dropped]
-    return "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines).encode()
-
-
-def _emitted(report_bytes):
-    plugin = PluginsManager().get_plugin("Ip360")
-    plugin.parseOutputString(report_bytes)
-    return json.loads(plugin.get_json())["hosts"]
-
-
 @pytest.mark.parametrize("dropped", COLUMNS)
 def test_missing_column_never_emits_null_required_fields(dropped):
-    hosts = _emitted(_without_column(_csv("80/tcp", "22/tcp"), dropped))
+    hosts = _hosts(_without_column(_csv("80/tcp", "22/tcp"), dropped))
 
     if dropped in ("IP", "Vulnerability"):
         assert hosts == []
@@ -264,7 +240,7 @@ def test_missing_column_never_emits_null_required_fields(dropped):
 def test_row_cut_after_vulnerability_name_imports_with_empty_description():
     report = (",".join(COLUMNS) + "\n10.0.0.1,Linux,host,WORKGROUP,80/tcp,Cut vuln\n").encode()
 
-    [host] = _emitted(report)
+    [host] = _hosts(report)
     [vuln] = host["services"][0]["vulnerabilities"]
 
     assert (vuln["name"], vuln["desc"], vuln["resolution"]) == ("Cut vuln", "", "")
@@ -282,11 +258,7 @@ def test_rows_without_ip_are_skipped():
 
 
 def test_report_without_vulnerability_column_imports_nothing():
-    lines = _csv("80/tcp", "22/tcp").decode().splitlines()
-    kept = [index for index, column in enumerate(lines[0].split(",")) if column != "Vulnerability"]
-    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
-
-    assert _vuln_names(report.encode()) == {}
+    assert _vuln_names(_without_column(_csv("80/tcp", "22/tcp"), "Vulnerability")) == {}
 
 
 def _process_report_file(tmp_path, content: bytes):
@@ -332,7 +304,7 @@ def test_process_report_keeps_non_ascii_text(tmp_path):
 
 @pytest.mark.parametrize("content", [
     "IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
-    "﻿IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
+    "\ufeffIP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
     b"\xef\xbb\xbfIP,Port,Vulnerability\n10.0.0.1,80/tcp,V\n",
     b"IP,Port,Vulnerability\n10.0.0.1,80/tcp,V\xff\n",
 ], ids=["text", "text_bom", "bytes_bom", "bytes_invalid_utf8"])
