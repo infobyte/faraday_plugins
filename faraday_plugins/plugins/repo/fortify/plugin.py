@@ -236,9 +236,11 @@ class FortifyParser:
             return
         try:
             fprcontent = ZipFile(io.BytesIO(output))
-        except BadZipFile:
-            # Not a valid fpr — leave fvdl/webinspect None and let caller skip.
-            return
+        except BadZipFile as e:
+            # Importing it as an empty scan would hide that nothing was read.
+            raise ValueError(
+                "Fortify report is neither FVDL XML nor an FPR (zip) file"
+            ) from e
         # Errors reading a member (over the size cap, corrupt or malformed
         # XML) propagate, so the import fails instead of looking empty.
         with fprcontent:

@@ -309,6 +309,53 @@ def test_fortify_fpr_with_malformed_member_xml_fails_the_import(tmp_path):
         PluginsManager(hostname_resolution=False).get_plugin("fortify").processReport(fpr)
 
 
+def test_fortify_fpr_member_over_default_size_limit_fails_the_import(tmp_path, monkeypatch):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    plugin_module = sys.modules[type(PluginsManager().get_plugin("fortify")).__module__]
+    monkeypatch.setattr(plugin_module, "MAX_ZIP_MEMBER_SIZE", _fortify_member_size(fpr) - 1)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(ValueError, match="'audit.fvdl' is .* over the .* byte limit"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_reference_child_without_namespace_is_imported(tmp_path):
+    """A ``<Reference>`` child with no namespace has no ``}`` in its tag."""
+    fvdl = (DATA / "fortify_fvdl_sample.fvdl").read_bytes().replace(
+        b"<Recommendations>Use parameterised queries.</Recommendations>",
+        b"<Recommendations>Use parameterised queries.</Recommendations>"
+        b'<References><Reference><Title xmlns="">t</Title></Reference></References>',
+    )
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(fpr)
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert len(vulns) == 2
+    sqli = next(v for v in vulns if v["external_id"] == "SQLI-001")
+    assert sqli["refs"] == [{"name": "Title: t", "type": "other"}]
+
+
+def test_fortify_fpr_deeply_nested_member_fails_the_import(tmp_path):
+    """libxml2 rejects XML nested deeper than its limit, so a depth bomb
+    fails the import with a parse error instead of exhausting resources."""
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", b"<FVDL>" + b"<a>" * 300 + b"</a>" * 300 + b"</FVDL>")
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(etree.XMLSyntaxError, match="[Dd]epth"):
+        plugin.processReport(fpr)
+    assert list(_flat_vulns(json.loads(plugin.get_json()))) == []
+
+
+def test_fortify_fpr_that_is_not_a_zip_fails_the_import(tmp_path):
+    fpr = tmp_path / "report.fpr"
+    fpr.write_bytes(b"this is not a zip archive")
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    with pytest.raises(ValueError, match="neither FVDL XML nor an FPR"):
+        plugin.processReport(fpr)
+
+
 def test_fortify_report_definition_xml(manager):
     """Fortify SCA's ``ReportDefinition`` XML carries Issue elements."""
     rep = _parse(manager, "fortify", "fortify_report_sample.xml")
