@@ -14,7 +14,24 @@ from faraday_plugins.plugins.plugin import PluginByExtension
 # ``fortify_max_zip_member_size`` plugin option (bytes).
 MAX_ZIP_MEMBER_SIZE = 100 * 1024 * 1024
 
+# Bytes inspected to tell FVDL and ReportDefinition XML apart. Detection
+# (report_belongs_to) and parsing must use the same window.
+SNIFF_SIZE = 2048
+
 logger = logging.getLogger(__name__)
+
+
+def _parse_xml(data):
+    """Parse report XML without resolving entities or touching the network.
+
+    lxml before 5.0 resolves external entities by default, so a report could
+    pull local files into the imported vulns (XXE). A new parser per call,
+    since lxml parsers must not be shared between threads.
+    """
+    parser = objectify.makeparser(
+        remove_blank_text=True, resolve_entities=False, no_network=True
+    )
+    return objectify.fromstring(data, parser)
 
 
 class FortifyPlugin(PluginByExtension):
@@ -53,7 +70,7 @@ class FortifyPlugin(PluginByExtension):
                 return False
             try:
                 with open(report_path, "rb") as f:
-                    head = f.read(2048)
+                    head = f.read(SNIFF_SIZE)
             except OSError:
                 return False
             return b"<FVDL" in head or (
@@ -114,9 +131,9 @@ class FortifyPlugin(PluginByExtension):
 
     def parseOutputString(self, output):
         # Pre-sniff: .fpr is a zip; .fvdl/ReportDefinition is XML.
-        head = output[:200] if isinstance(output, (bytes, bytearray)) else b""
+        head = output[:SNIFF_SIZE] if isinstance(output, (bytes, bytearray)) else b""
         if not head and isinstance(output, str):
-            head = output[:200].encode("utf-8", errors="replace")
+            head = output[:SNIFF_SIZE].encode("utf-8", errors="replace")
 
         # Standalone Fortify ReportDefinition XML (custom Fortify report exports
         # with <Issue iid=...> elements inside).
@@ -140,7 +157,7 @@ class FortifyPlugin(PluginByExtension):
         """
         if isinstance(output, str):
             output = output.encode("utf-8")
-        root = objectify.fromstring(output)
+        root = _parse_xml(output)
         host_cache = {}
 
         # Severity is exposed as Folder ("Critical"/"High"/"Medium"/"Low")
@@ -232,7 +249,7 @@ class FortifyParser:
             output = output.encode("utf-8")
         # Standalone .fvdl files are XML, not zip.
         if output.startswith(b"<?xml") or output.startswith(b"<FVDL"):
-            self.fvdl = objectify.fromstring(output)
+            self.fvdl = _parse_xml(output)
             return
         try:
             fprcontent = ZipFile(io.BytesIO(output))
@@ -258,7 +275,7 @@ class FortifyParser:
                 f"Fortify FPR member {name!r} is {info.file_size} bytes, over the "
                 f"{self.max_zip_member_size} byte limit (fortify_max_zip_member_size)"
             )
-        return objectify.fromstring(zf.read(info))
+        return _parse_xml(zf.read(info))
 
     @staticmethod
     def _raise_if_nothing_parsed(failures, parsed_any, what, suppressed=0):

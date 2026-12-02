@@ -379,6 +379,51 @@ def test_fortify_fpr_that_is_not_a_zip_fails_the_import(tmp_path):
         plugin.processReport(fpr)
 
 
+def _with_external_entity(xml, secret_path, anchor, root):
+    """Declare an external entity pointing to ``secret_path`` and use it right
+    after ``anchor``."""
+    doctype = f'<!DOCTYPE {root} [<!ENTITY xxe SYSTEM "{secret_path.as_uri()}">]>'.encode()
+    declaration_end = xml.index(b"?>") + 2
+    xml = xml[:declaration_end] + doctype + xml[declaration_end:]
+    return xml.replace(anchor, anchor + b" &xxe;")
+
+
+@pytest.mark.parametrize("packaging", ["fpr", "fvdl"])
+def test_fortify_fvdl_does_not_resolve_external_entities(tmp_path, packaging):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("XXE-SECRET-MARKER")
+    fvdl = _with_external_entity(
+        (DATA / "fortify_fvdl_sample.fvdl").read_bytes(), secret,
+        b"Use parameterised queries.", "FVDL",
+    )
+    report = tmp_path / f"report.{packaging}"
+    if packaging == "fpr":
+        with ZipFile(report, "w") as zf:
+            zf.writestr("audit.fvdl", fvdl)
+    else:
+        report.write_bytes(fvdl)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(report)
+    output = plugin.get_json()
+    assert "XXE-SECRET-MARKER" not in output
+    assert len(list(_flat_vulns(json.loads(output)))) == 2
+
+
+def test_fortify_report_definition_does_not_resolve_external_entities(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("XXE-SECRET-MARKER")
+    sample = (DATA / "fortify_report_sample.xml").read_bytes()
+    abstract = sample[sample.index(b"<Abstract>") + len(b"<Abstract>"):sample.index(b"</Abstract>")]
+    xml = _with_external_entity(sample, secret, abstract, "ReportDefinition")
+    report = tmp_path / "report.xml"
+    report.write_bytes(xml)
+    plugin = PluginsManager(hostname_resolution=False).get_plugin("fortify")
+    plugin.processReport(report)
+    output = plugin.get_json()
+    assert "XXE-SECRET-MARKER" not in output
+    assert len(list(_flat_vulns(json.loads(output)))) == 2
+
+
 def test_fortify_report_definition_xml(manager):
     """Fortify SCA's ``ReportDefinition`` XML carries Issue elements."""
     rep = _parse(manager, "fortify", "fortify_report_sample.xml")
