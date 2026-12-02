@@ -232,6 +232,55 @@ def test_rows_without_vulnerability_name_are_skipped():
     assert _vuln_names(report) == {"10.0.0.1": ["Kept vuln"]}
 
 
+def _without_column(report_bytes, dropped):
+    lines = report_bytes.decode().splitlines()
+    kept = [index for index, column in enumerate(lines[0].split(",")) if column != dropped]
+    return "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines).encode()
+
+
+def _emitted(report_bytes):
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(report_bytes)
+    return json.loads(plugin.get_json())["hosts"]
+
+
+@pytest.mark.parametrize("dropped", COLUMNS)
+def test_missing_column_never_emits_null_required_fields(dropped):
+    hosts = _emitted(_without_column(_csv("80/tcp", "22/tcp"), dropped))
+
+    if dropped in ("IP", "Vulnerability"):
+        assert hosts == []
+        return
+    assert len(hosts) == 2
+    for host in hosts:
+        assert isinstance(host["ip"], str) and host["ip"]
+        for service in host["services"]:
+            for vuln in service["vulnerabilities"]:
+                assert isinstance(vuln["name"], str) and vuln["name"]
+                assert isinstance(vuln["desc"], str)
+                assert isinstance(vuln["resolution"], str)
+
+
+def test_row_cut_after_vulnerability_name_imports_with_empty_description():
+    report = (",".join(COLUMNS) + "\n10.0.0.1,Linux,host,WORKGROUP,80/tcp,Cut vuln\n").encode()
+
+    [host] = _emitted(report)
+    [vuln] = host["services"][0]["vulnerabilities"]
+
+    assert (vuln["name"], vuln["desc"], vuln["resolution"]) == ("Cut vuln", "", "")
+
+
+def test_rows_without_ip_are_skipped():
+    report = (
+        ",".join(COLUMNS) + "\n"
+        " 10.0.0.1 ,Linux,host,WORKGROUP,80/tcp,Kept,desc,fix,,,,,5.0,\n"
+        ",Linux,host,WORKGROUP,80/tcp,No ip,desc,fix,,,,,5.0,\n"
+        " \t ,Linux,host,WORKGROUP,80/tcp,Blank ip,desc,fix,,,,,5.0,\n"
+    ).encode()
+
+    assert _vuln_names(report) == {"10.0.0.1": ["Kept"]}
+
+
 def test_report_without_vulnerability_column_imports_nothing():
     lines = _csv("80/tcp", "22/tcp").decode().splitlines()
     kept = [index for index, column in enumerate(lines[0].split(",")) if column != "Vulnerability"]

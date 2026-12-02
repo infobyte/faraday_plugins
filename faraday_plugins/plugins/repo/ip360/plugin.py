@@ -92,18 +92,20 @@ class Ip360Parser:
         result = []
         for row in rows:
             vuln_name = (row.get("Vulnerability") or "").strip()
-            if not vuln_name:
-                # Rows without a vulnerability name (blank cell, missing
-                # column or truncated row) cannot become a Faraday vuln.
+            ip = (row.get("IP") or "").strip()
+            if not vuln_name or not ip:
+                # Rows without a vulnerability name or an IP (blank cell,
+                # missing column or truncated row) cannot become a Faraday
+                # vuln: the server rejects the whole report on a null host ip.
                 continue
 
             host = {
-                "name": row.get("IP"),
+                "name": ip,
                 "os": row.get("OS")
             }
 
             interface = {
-                "name": row.get("IP"),
+                "name": ip,
                 "hostname_resolution": [row.get("NetBIOS Name")],
                 "network_segment": row.get("NetBIOS Domain"),
             }
@@ -112,8 +114,9 @@ class Ip360Parser:
 
             vulnerability = {
                 "name": vuln_name,
-                "description": row.get("Description"),
-                "resolution": row.get("Remediation"),
+                # The server requires a non-null desc; missing cells become "".
+                "description": row.get("Description") or "",
+                "resolution": row.get("Remediation") or "",
                 "ref": build_refs(row),
                 "severity": row.get("CVSS V2")
             }
