@@ -14,7 +14,7 @@ COLUMNS = [
 ]
 
 
-def _csv(*ports):
+def _csv(*ports, cvss_v2="5.0"):
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=COLUMNS)
     writer.writeheader()
@@ -24,7 +24,7 @@ def _csv(*ports):
             "NetBIOS Domain": "WORKGROUP", "Port": port, "Vulnerability": f"Vuln {index}",
             "Description": "desc", "Remediation": "fix", "CVE": "CVE-2020-0001",
             "Vulnerability ID": "1", "Risk": "2", "Skill": "3",
-            "CVSS V2": "5.0", "CVSS V3": "5.0",
+            "CVSS V2": cvss_v2, "CVSS V3": "5.0",
         })
     return buffer.getvalue().encode()
 
@@ -60,15 +60,47 @@ def test_parse_port_splits_valid_cells_and_falls_back_on_malformed(port_value, e
 
 
 def test_malformed_port_cells_import_as_port_zero():
-    services = _services("abc/tcp", "abc", "-", "22/tcp", "8080")
+    services = _services("abc/tcp", "abc", "-", "", "22/tcp", "8080")
 
     assert services == [
+        (0, "unknown"),
         (0, "unknown"),
         (0, "unknown"),
         (0, "unknown"),
         (22, "tcp"),
         (8080, "unknown"),
     ]
+
+
+def test_report_without_port_column_imports_services_as_port_zero():
+    lines = _csv("80/tcp").decode().splitlines()
+    kept = [index for index, column in enumerate(lines[0].split(",")) if column != "Port"]
+    report = "\n".join(",".join(line.split(",")[i] for i in kept) for line in lines)
+
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(report.encode())
+    [host] = json.loads(plugin.get_json())["hosts"]
+
+    assert [(s["port"], s["protocol"]) for s in host["services"]] == [(0, "unknown")]
+    assert len(host["services"][0]["vulnerabilities"]) == 1
+
+
+@pytest.mark.parametrize("cvss_v2, severity", [
+    ("N/A", "info"),
+    ("", "info"),
+    ("2.1", "low"),
+    ("5.0", "med"),
+    ("9.8", "high"),
+    ("10", "high"),
+    ("11", "info"),
+    ("-1", "info"),
+])
+def test_cvss_v2_maps_to_severity(cvss_v2, severity):
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(_csv("80/tcp", cvss_v2=cvss_v2))
+    [host] = json.loads(plugin.get_json())["hosts"]
+
+    assert [v["severity"] for v in host["services"][0]["vulnerabilities"]] == [severity]
 
 
 def _vulns(report_bytes):
