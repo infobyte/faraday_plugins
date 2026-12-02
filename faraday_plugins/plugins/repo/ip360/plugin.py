@@ -4,9 +4,12 @@ Copyright (C) 2018  Infobyte LLC (http://www.infobytesec.com/)
 See the file 'doc/LICENSE' for the license information
 """
 import csv
+import sys
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginBase
 
+MAX_PORT = 65535
+MAX_PORT_DIGITS = len(str(MAX_PORT))
 
 def calculate_severity(number):
     if number is None:
@@ -27,13 +30,15 @@ def calculate_severity(number):
 def parse_port(port_value):
     """Split an IP360 ``Port`` cell (``80/tcp``, ``80``, ``-``) into (port, protocol).
 
-    Anything whose port part is not a decimal number falls back to port 0
-    with an unknown protocol, so a malformed cell never aborts the import.
+    Anything whose port part is not a decimal number in the TCP/UDP range
+    falls back to port 0 with an unknown protocol, so a malformed cell never
+    aborts the import. The length check comes first: ``int()`` refuses
+    strings longer than 4300 digits even when ``isdecimal()`` accepts them.
     """
     port, _, protocol = (port_value or "").strip().partition("/")
     port = port.strip()
     protocol = protocol.strip()
-    if not port.isdecimal():
+    if not (port.isdecimal() and len(port) <= MAX_PORT_DIGITS and int(port) <= MAX_PORT):
         return "0", "unknown"
     return port, protocol or "unknown"
 
@@ -71,9 +76,16 @@ class Ip360Parser:
         self.csv_reader = csv.DictReader(self.csv_content, delimiter=',', quotechar='"')
 
     def parse(self):
+        # Long descriptions can exceed csv's default 128 KiB per field, which
+        # raises csv.Error. The limit is process-wide, so restore it after reading.
+        previous_limit = csv.field_size_limit(sys.maxsize)
+        try:
+            rows = list(self.csv_reader)
+        finally:
+            csv.field_size_limit(previous_limit)
 
         result = []
-        for row in self.csv_reader:
+        for row in rows:
             vuln_name = (row.get("Vulnerability") or "").strip()
             if not vuln_name:
                 # Rows without a vulnerability name (blank cell, missing

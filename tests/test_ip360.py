@@ -1,11 +1,12 @@
 import csv
 import io
 import json
+import sys
 
 import pytest
 
 from faraday_plugins.plugins.manager import PluginsManager
-from faraday_plugins.plugins.repo.ip360.plugin import build_refs, parse_port
+from faraday_plugins.plugins.repo.ip360.plugin import Ip360Parser, build_refs, parse_port
 
 COLUMNS = [
     "IP", "OS", "NetBIOS Name", "NetBIOS Domain", "Port", "Vulnerability",
@@ -54,15 +55,23 @@ def _services(*ports):
     ("-1/tcp", ("0", "unknown")),
     ("8.0/tcp", ("0", "unknown")),
     ("²/tcp", ("0", "unknown")),
+    ("0/tcp", ("0", "tcp")),
+    ("65535/udp", ("65535", "udp")),
+    ("00080/tcp", ("00080", "tcp")),
+    ("65536/tcp", ("0", "unknown")),
+    ("000080/tcp", ("0", "unknown")),
+    ("9" * 5000 + "/tcp", ("0", "unknown")),
 ])
 def test_parse_port_splits_valid_cells_and_falls_back_on_malformed(port_value, expected):
     assert parse_port(port_value) == expected
 
 
 def test_malformed_port_cells_import_as_port_zero():
-    services = _services("abc/tcp", "abc", "-", "", "22/tcp", "8080")
+    services = _services("abc/tcp", "abc", "-", "", "9" * 5000 + "/tcp", "65536/tcp", "22/tcp", "8080")
 
     assert services == [
+        (0, "unknown"),
+        (0, "unknown"),
         (0, "unknown"),
         (0, "unknown"),
         (0, "unknown"),
@@ -70,6 +79,41 @@ def test_malformed_port_cells_import_as_port_zero():
         (22, "tcp"),
         (8080, "unknown"),
     ]
+
+
+def test_field_longer_than_csv_default_limit_imports_and_restores_limit():
+    description = "A" * 200_000
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=COLUMNS)
+    writer.writeheader()
+    writer.writerow({
+        "IP": "10.0.0.1", "Port": "80/tcp", "Vulnerability": "Long vuln",
+        "Description": description, "CVSS V2": "5.0",
+    })
+    previous_limit = csv.field_size_limit()
+
+    plugin = PluginsManager().get_plugin("Ip360")
+    plugin.parseOutputString(buffer.getvalue().encode())
+    [host] = json.loads(plugin.get_json())["hosts"]
+
+    assert [v["desc"] for v in host["services"][0]["vulnerabilities"]] == [description]
+    assert csv.field_size_limit() == previous_limit
+
+
+def test_csv_limit_is_restored_when_reading_fails(monkeypatch):
+    parser = Ip360Parser(_csv("80/tcp"))
+    previous_limit = csv.field_size_limit()
+
+    def broken_rows():
+        assert csv.field_size_limit() == sys.maxsize
+        raise csv.Error("broken row")
+        yield
+
+    monkeypatch.setattr(parser, "csv_reader", broken_rows())
+
+    with pytest.raises(csv.Error):
+        parser.parse()
+    assert csv.field_size_limit() == previous_limit
 
 
 def test_report_without_port_column_imports_services_as_port_zero():
