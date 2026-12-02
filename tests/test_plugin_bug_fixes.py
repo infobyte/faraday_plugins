@@ -15,8 +15,10 @@ is caught immediately.
 import json
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
+from lxml import etree
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data" / "sandbox"
@@ -236,6 +238,35 @@ def test_fortify_standalone_fvdl(manager):
     rep = _parse(manager, "fortify", "fortify_fvdl_sample.fvdl")
     vulns = list(_flat_vulns(rep))
     assert len(vulns) == 2
+
+
+def _fortify_fpr_without_traces(tmp_path, instance_ids):
+    """Pack the sample FVDL as an ``.fpr``, dropping ``<Trace>`` from the
+    given vulnerabilities so they become malformed."""
+    fvdl = etree.parse(str(DATA / "fortify_fvdl_sample.fvdl"))
+    ns = {"f": "xmlns://www.fortifysoftware.com/schema/fvdl"}
+    for vuln in fvdl.iterfind(".//f:Vulnerability", ns):
+        if vuln.findtext("f:InstanceInfo/f:InstanceID", namespaces=ns) in instance_ids:
+            trace = vuln.find("f:AnalysisInfo/f:Unified/f:Trace", ns)
+            trace.getparent().remove(trace)
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", etree.tostring(fvdl, xml_declaration=True, encoding="UTF-8"))
+    return fpr
+
+
+def test_fortify_fpr_skips_malformed_vuln_and_keeps_valid_ones(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    plugin.processReport(_fortify_fpr_without_traces(tmp_path, {"LOG-001"}))
+    vulns = list(_flat_vulns(json.loads(plugin.get_json())))
+    assert [v["external_id"] for v in vulns] == ["SQLI-001"]
+
+
+def test_fortify_fpr_with_every_vuln_malformed_fails_the_import(manager, tmp_path):
+    plugin = manager.get_plugin("fortify")
+    fpr = _fortify_fpr_without_traces(tmp_path, {"SQLI-001", "LOG-001"})
+    with pytest.raises(ValueError, match="all 2 entries are malformed"):
+        plugin.processReport(fpr)
 
 
 def test_fortify_report_definition_xml(manager):

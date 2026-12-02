@@ -2,6 +2,7 @@ import base64
 import io
 import re
 import html
+import logging
 from zipfile import ZipFile
 
 import html2text
@@ -10,6 +11,8 @@ from faraday_plugins.plugins.plugin import PluginByExtension
 
 
 MAX_ZIP_MEMBER_SIZE = 100 * 1024 * 1024
+
+logger = logging.getLogger(__name__)
 
 
 class FortifyPlugin(PluginByExtension):
@@ -234,146 +237,181 @@ class FortifyParser:
             return None
         return objectify.fromstring(zf.read(info))
 
+    @staticmethod
+    def _raise_if_nothing_parsed(failures, parsed_any, what):
+        # Skipping malformed entries keeps the valid ones, but a report where
+        # every entry failed must not be imported as a successful empty scan.
+        if failures and not parsed_any:
+            raise ValueError(
+                f"Fortify {what}: all {len(failures)} entries are malformed"
+            ) from failures[-1]
+
     def _process_fvdl(self):
+        failures = []
         for vuln in self.fvdl.Vulnerabilities.iterchildren():
-
-            vulnID = vuln.InstanceInfo.InstanceID
-
-            if vulnID in self.suppressed:
-                continue
-
-            self.vulns[vulnID] = {}
-
-            # the last children of Primary (Entry tags) always contains vuln filename ,path and line
-            _last_entry = None
-            for _last_entry in vuln.AnalysisInfo.Unified.Trace.Primary.iterchildren():
-                pass
-
-            path = _last_entry.Node.SourceLocation.get('path')
-
-            self.vulns[vulnID]['host'] = path
-            self.vulns[vulnID]['name'] = "{} {}".format(vuln.ClassInfo.Type,
-                                                        getattr(vuln.ClassInfo, "Subtype", ""))
-            self.vulns[vulnID]['class'] = vuln.ClassInfo.ClassID
-            self.vulns[vulnID]['replacements'] = {}
-
-            self.vulns[vulnID]['severity'] = self.calculate_severity(vuln)
-
-            # placeholder for storing hosts ids when created in main plugin method
-            if path not in self.hosts.keys():
-                self.hosts[path] = None
-
-            if vuln.ClassInfo.ClassID not in self.vuln_classes:
-                self.vuln_classes.append(vuln.ClassInfo.ClassID)
-
-            # fortify bug that when it has no replacements, shows blank in fortify dashboard
-            if not hasattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions"):
-                self.vulns[vulnID]['replacements'] = None
-                continue
-
             try:
-                getattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions")
+                parsed = self._parse_fvdl_vuln(vuln)
+            except Exception as e:
+                logger.warning("Skipping malformed Fortify vulnerability: %s", e)
+                failures.append(e)
+                continue
+            if parsed is None:
+                continue
+            vulnID, vuln_entry, path, class_id = parsed
+            # Commit only fully parsed vulns, so a failure never leaves a
+            # half-built entry or an orphan host behind.
+            self.vulns[vulnID] = vuln_entry
+            if path not in self.hosts.keys():
+                # placeholder for storing hosts ids when created in main plugin method
+                self.hosts[path] = None
+            if class_id not in self.vuln_classes:
+                self.vuln_classes.append(class_id)
+        self._raise_if_nothing_parsed(failures, bool(self.vulns), "FVDL")
 
-                for repl in vuln.AnalysisInfo.Unified.ReplacementDefinitions.iterchildren(
-                        tag="{xmlns://www.fortifysoftware.com/schema/fvdl}Def"):
+    def _parse_fvdl_vuln(self, vuln):
+        vulnID = vuln.InstanceInfo.InstanceID
 
-                    repl_val = repl.get('key')
-                    if repl.get('link'):
-                        repl_val = repl.get('link')
+        if vulnID in self.suppressed:
+            return None
 
-                    self.vulns[vulnID]['replacements'][repl_val] = repl.get('value')
-            except AttributeError:
-                self.vulns[vulnID]['replacements'] = None
+        # the last children of Primary (Entry tags) always contains vuln filename ,path and line
+        _last_entry = None
+        for _last_entry in vuln.AnalysisInfo.Unified.Trace.Primary.iterchildren():
+            pass
+
+        path = _last_entry.Node.SourceLocation.get('path')
+        class_id = vuln.ClassInfo.ClassID
+
+        vuln_entry = {
+            'host': path,
+            'name': "{} {}".format(vuln.ClassInfo.Type, getattr(vuln.ClassInfo, "Subtype", "")),
+            'class': class_id,
+            'replacements': {},
+            'severity': self.calculate_severity(vuln),
+        }
+
+        # fortify bug that when it has no replacements, shows blank in fortify dashboard
+        if not hasattr(vuln.AnalysisInfo.Unified, "ReplacementDefinitions"):
+            vuln_entry['replacements'] = None
+            return vulnID, vuln_entry, path, class_id
+
+        try:
+            for repl in vuln.AnalysisInfo.Unified.ReplacementDefinitions.iterchildren(
+                    tag="{xmlns://www.fortifysoftware.com/schema/fvdl}Def"):
+
+                repl_val = repl.get('key')
+                if repl.get('link'):
+                    repl_val = repl.get('link')
+
+                vuln_entry['replacements'][repl_val] = repl.get('value')
+        except AttributeError:
+            vuln_entry['replacements'] = None
+        return vulnID, vuln_entry, path, class_id
 
     def _process_webinspect(self):
+        failures = []
         for session in self.webinspect.getchildren():
-            hostname = session.Host.text
-            port = session.Port.text
-            service_data = {}
-            if port:
-                service_data['port'] = port
+            try:
+                session_vulns = self._parse_webinspect_session(session)
+            except Exception as e:
+                logger.warning("Skipping malformed WebInspect session: %s", e)
+                failures.append(e)
+                continue
+            # Commit per session, so a failure halfway through a session
+            # never leaves part of its issues behind.
+            self.sast_vulns.extend(session_vulns)
+        self._raise_if_nothing_parsed(failures, bool(self.sast_vulns), "WebInspect")
 
-            path = session.Request.Path.text
-            query = session.Request.FullQuery.text
-            method = session.Request.Method.text
-            request = ''
-            if session.RawRequest.text:
-                request = base64.b64decode(session.RawRequest.text)
-            response = ''
-            if session.RawResponse.text:
-                response = base64.b64decode(session.RawResponse.text)
-            status_code = session.Response.StatusCode.text
+    def _parse_webinspect_session(self, session):
+        session_vulns = []
+        hostname = session.Host.text
+        port = session.Port.text
+        service_data = {}
+        if port:
+            service_data['port'] = port
 
-            for issues in session.Issues:
-                for issue_data in issues.getchildren():
-                    params = ''
-                    check_type = issue_data.CheckTypeID
-                    if check_type.text.lower() != 'vulnerability':
-                        # TODO: when plugins accept tags, we should this as a tag.
-                        pass
-                    name = issue_data.Name.text
-                    external_id = issue_data.VulnerabilityID.text
-                    faraday_severities = {
-                        0: 'info',
-                        1: 'low',
-                        2: 'med',
-                        3: 'high',
-                        4: 'critical'
-                    }
-                    severity = faraday_severities[issue_data.Severity]
-                    references = []
-                    try:
-                        classifications = issue_data.Classifications.getchildren()
-                    except AttributeError:
-                        classifications = []
+        path = session.Request.Path.text
+        query = session.Request.FullQuery.text
+        method = session.Request.Method.text
+        request = b''
+        if session.RawRequest.text:
+            request = base64.b64decode(session.RawRequest.text)
+        response = ''
+        if session.RawResponse.text:
+            response = base64.b64decode(session.RawResponse.text)
+        status_code = session.Response.StatusCode.text
 
-                    for classification in classifications:
-                        references.append(classification.text)
+        for issues in session.Issues:
+            for issue_data in issues.getchildren():
+                params = ''
+                check_type = issue_data.CheckTypeID
+                if check_type.text.lower() != 'vulnerability':
+                    # TODO: when plugins accept tags, we should this as a tag.
+                    pass
+                name = issue_data.Name.text
+                external_id = issue_data.VulnerabilityID.text
+                faraday_severities = {
+                    0: 'info',
+                    1: 'low',
+                    2: 'med',
+                    3: 'high',
+                    4: 'critical'
+                }
+                severity = faraday_severities[issue_data.Severity]
+                references = []
+                try:
+                    classifications = issue_data.Classifications.getchildren()
+                except AttributeError:
+                    classifications = []
 
-                    # Build description
-                    description = ''
-                    for report_section in issue_data.findall('./ReportSection'):
-                        description += f'{report_section.Name.text} \n'
-                        description += f'{report_section.SectionText.text} \n'
-                    description += f'{issue_data.get("id")} \n'
+                for classification in classifications:
+                    references.append(classification.text)
 
-                    h = html2text.HTML2Text()
-                    description = h.handle(description)
+                # Build description
+                description = ''
+                for report_section in issue_data.findall('./ReportSection'):
+                    description += f'{report_section.Name.text} \n'
+                    description += f'{report_section.SectionText.text} \n'
+                description += f'{issue_data.get("id")} \n'
 
-                    for repro_step in issue_data.findall('./ReproSteps'):
-                        step = repro_step.ReproStep
+                h = html2text.HTML2Text()
+                description = h.handle(description)
 
-                        if step is not None:
-                            try:
-                                params = step.PostParams.text
-                            except AttributeError:
-                                pass
+                for repro_step in issue_data.findall('./ReproSteps'):
+                    step = repro_step.ReproStep
 
-                        if not hostname:
-                            # This seems to be a mobile app
-                            hostname = session.URL.text
+                    if step is not None:
+                        try:
+                            params = step.PostParams.text
+                        except AttributeError:
+                            pass
 
-                        if not port:
-                            service_data['name'] = step.Url.text
-                            service_data['port'] = step.sourceline
+                    if not hostname:
+                        # This seems to be a mobile app
+                        hostname = session.URL.text
 
-                        self.sast_vulns.append({
-                            "host": hostname,
-                            "severity": severity,
-                            "service": service_data,
-                            "name": name,
-                            "description": description,
-                            "external_id": external_id,
-                            "references": references,
-                            "method": method,
-                            "query": query,
-                            "response": response,
-                            "request": request.decode('utf-8'),
-                            "path": path,
-                            "params": params,
-                            "status_code": status_code,
-                            "website": session.URL.text
-                        })
+                    if not port:
+                        service_data['name'] = step.Url.text
+                        service_data['port'] = step.sourceline
+
+                    session_vulns.append({
+                        "host": hostname,
+                        "severity": severity,
+                        "service": service_data,
+                        "name": name,
+                        "description": description,
+                        "external_id": external_id,
+                        "references": references,
+                        "method": method,
+                        "query": query,
+                        "response": response,
+                        "request": request.decode('utf-8'),
+                        "path": path,
+                        "params": params,
+                        "status_code": status_code,
+                        "website": session.URL.text
+                    })
+        return session_vulns
 
     def _extract_vulns(self):
         # make list of false positives
@@ -387,20 +425,10 @@ class FortifyParser:
                 self.suppressed.append(issue.get('instanceId'))
 
         if self.fvdl is not None:
-            try:
-                self._process_fvdl()
-            except Exception:
-                self.fvdl = None
-                self.vulns = {}
-                self.hosts = {}
-                self.vuln_classes = []
+            self._process_fvdl()
 
         if self.webinspect is not None:
-            try:
-                self._process_webinspect()
-            except Exception:
-                self.webinspect = None
-                self.sast_vulns = []
+            self._process_webinspect()
 
     def calculate_severity(self, vuln):
 
