@@ -24,6 +24,20 @@ def calculate_severity(number):
         return "high"
 
 
+def parse_port(port_value):
+    """Split an IP360 ``Port`` cell (``80/tcp``, ``80``, ``-``) into (port, protocol).
+
+    Anything whose port part is not a decimal number falls back to port 0
+    with an unknown protocol, so a malformed cell never aborts the import.
+    """
+    port, _, protocol = (port_value or "").strip().partition("/")
+    port = port.strip()
+    protocol = protocol.strip()
+    if not port.isdecimal():
+        return "0", "unknown"
+    return port, protocol or "unknown"
+
+
 class Ip360Parser:
 
     def __init__(self, csv_content):
@@ -83,15 +97,7 @@ class Ip360Plugin(PluginBase):
         parser = Ip360Parser(output)
         for host, interface, service, vulnerability in parser.parse():
             h_id = self.createAndAddHost(host.get("name"), host.get("os"), hostnames=interface.get("hostname_resolution"))
-            port_value = service.get("port")
-            if not port_value or port_value == "-":
-                port = "0"
-                protocol = "unknown"
-            elif "/" in port_value:
-                port, protocol = port_value.split("/", 1)
-            else:
-                port = port_value
-                protocol = "unknown"
+            port, protocol = parse_port(service.get("port"))
 
             s_id = self.createAndAddServiceToHost(
                 h_id,
