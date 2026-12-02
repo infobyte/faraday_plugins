@@ -269,6 +269,46 @@ def test_fortify_fpr_with_every_vuln_malformed_fails_the_import(manager, tmp_pat
         plugin.processReport(fpr)
 
 
+def _fortify_member_size(fpr):
+    with ZipFile(fpr) as zf:
+        return zf.getinfo("audit.fvdl").file_size
+
+
+def test_fortify_fpr_member_over_size_limit_fails_the_import(tmp_path):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    limit = _fortify_member_size(fpr) - 1
+    plugin = PluginsManager(
+        hostname_resolution=False, fortify_max_zip_member_size=limit
+    ).get_plugin("fortify")
+    with pytest.raises(ValueError, match="'audit.fvdl' is .* over the .* byte limit"):
+        plugin.processReport(fpr)
+
+
+def test_fortify_fpr_member_at_size_limit_is_imported(tmp_path):
+    fpr = _fortify_fpr_without_traces(tmp_path, set())
+    plugin = PluginsManager(
+        hostname_resolution=False, fortify_max_zip_member_size=_fortify_member_size(fpr)
+    ).get_plugin("fortify")
+    plugin.processReport(fpr)
+    assert len(list(_flat_vulns(json.loads(plugin.get_json())))) == 2
+
+
+@pytest.mark.parametrize("value", [0, -1, "100", 1.5, True])
+def test_fortify_rejects_invalid_max_zip_member_size(value):
+    with pytest.raises(ValueError, match="fortify_max_zip_member_size"):
+        PluginsManager(
+            hostname_resolution=False, fortify_max_zip_member_size=value
+        ).get_plugin("fortify")
+
+
+def test_fortify_fpr_with_malformed_member_xml_fails_the_import(tmp_path):
+    fpr = tmp_path / "report.fpr"
+    with ZipFile(fpr, "w") as zf:
+        zf.writestr("audit.fvdl", b"<FVDL><Vulnerabilities>")
+    with pytest.raises(etree.XMLSyntaxError):
+        PluginsManager(hostname_resolution=False).get_plugin("fortify").processReport(fpr)
+
+
 def test_fortify_report_definition_xml(manager):
     """Fortify SCA's ``ReportDefinition`` XML carries Issue elements."""
     rep = _parse(manager, "fortify", "fortify_report_sample.xml")

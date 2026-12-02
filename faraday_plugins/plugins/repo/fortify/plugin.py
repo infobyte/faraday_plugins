@@ -3,13 +3,15 @@ import io
 import re
 import html
 import logging
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import html2text
 from lxml import objectify
 from faraday_plugins.plugins.plugin import PluginByExtension
 
 
+# Default cap for each XML member read from an .fpr. Override it with the
+# ``fortify_max_zip_member_size`` plugin option (bytes).
 MAX_ZIP_MEMBER_SIZE = 100 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,18 @@ class FortifyPlugin(PluginByExtension):
         self.plugin_version = "0.1.0"
         self.extension = [".fpr", ".fvdl", ".xml"]
         self.open_options = {"mode": "rb"}
+        self.max_zip_member_size = self._read_max_zip_member_size(kwargs)
+
+    @staticmethod
+    def _read_max_zip_member_size(kwargs):
+        value = kwargs.get("fortify_max_zip_member_size")
+        if value is None:
+            return MAX_ZIP_MEMBER_SIZE
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"fortify_max_zip_member_size must be a positive integer, got {value!r}"
+            )
+        return value
 
     # The .xml extension is shared by many other plugins (metasploit, nmap, etc.).
     # Only claim XML files that look like Fortify output (FVDL or Fortify Report).
@@ -110,7 +124,7 @@ class FortifyPlugin(PluginByExtension):
             self._parse_report_xml(output)
             return True
 
-        fp = FortifyParser(output)
+        fp = FortifyParser(output, max_zip_member_size=self.max_zip_member_size)
         if fp.fvdl is not None:
             self._process_fvdl_vulns(fp)
         if fp.webinspect is not None:
@@ -191,7 +205,8 @@ class FortifyParser:
     Parser for fortify on demand
     """
 
-    def __init__(self, output):
+    def __init__(self, output, max_zip_member_size=MAX_ZIP_MEMBER_SIZE):
+        self.max_zip_member_size = max_zip_member_size
         self.vulns = {}
         self.sast_vulns = []
         self.hosts = {}
@@ -220,21 +235,27 @@ class FortifyParser:
             self.fvdl = objectify.fromstring(output)
             return
         try:
-            with ZipFile(io.BytesIO(output)) as fprcontent:
-                self.fvdl = self._load_member(fprcontent, 'audit.fvdl')
-                self.webinspect = self._load_member(fprcontent, 'webinspect.xml')
-                self.audit = self._load_member(fprcontent, 'audit.xml')
-        except Exception:
+            fprcontent = ZipFile(io.BytesIO(output))
+        except BadZipFile:
             # Not a valid fpr — leave fvdl/webinspect None and let caller skip.
-            pass
+            return
+        # Errors reading a member (over the size cap, corrupt or malformed
+        # XML) propagate, so the import fails instead of looking empty.
+        with fprcontent:
+            self.fvdl = self._load_member(fprcontent, 'audit.fvdl')
+            self.webinspect = self._load_member(fprcontent, 'webinspect.xml')
+            self.audit = self._load_member(fprcontent, 'audit.xml')
 
     def _load_member(self, zf, name):
         try:
             info = zf.getinfo(name)
         except KeyError:
             return None
-        if info.file_size > MAX_ZIP_MEMBER_SIZE:
-            return None
+        if info.file_size > self.max_zip_member_size:
+            raise ValueError(
+                f"Fortify FPR member {name!r} is {info.file_size} bytes, over the "
+                f"{self.max_zip_member_size} byte limit (fortify_max_zip_member_size)"
+            )
         return objectify.fromstring(zf.read(info))
 
     @staticmethod
