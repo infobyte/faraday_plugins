@@ -7,6 +7,9 @@ See the file 'doc/LICENSE' for the license information
 import csv
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
+
+HEADER_DELIMITERS = (",", ";", "\t", "|")
 
 
 class AssetCSVPlugin(PluginCSVFormat):
@@ -20,49 +23,55 @@ class AssetCSVPlugin(PluginCSVFormat):
 
     def parseOutputString(self, output):
         clean_output = output.strip().strip("'")
-        f = StringIO(clean_output)
-
-        try:
-            sample = clean_output[:1024]
-            dialect = csv.Sniffer().sniff(sample)
-
-            f.seek(0)
-            reader = csv.reader(f, dialect)
-
-            headers = next(reader)
-            headers = [h.strip().lower() for h in headers]
-
-            missing_headers = self.csv_headers - set(headers)
-            if missing_headers:
-                self.logger.error(
-                    f"Missing required headers: {', '.join(missing_headers)}"
-                )
-                return
-
-            for row in reader:
-                if not any(field.strip() for field in row):
-                    continue
-
-                row_data = {
-                    headers[i]: row[i].strip()
-                    for i in range(min(len(headers), len(row)))
-                }
-
-                self.createAndAddHost(
-                    name=row_data["asset"],
-                    description=row_data.get("description", ""),
-                    os=row_data.get("os", ""),
-                    mac=row_data.get("mac_address", ""),
-                )
-
-        except csv.Error as e:
-            self.logger.error(f"CSV parsing error: {str(e)}")
-        except StopIteration:
+        reader, headers = self._read_header(clean_output)
+        if reader is None:
             self.logger.error("Empty CSV file")
-        except Exception as e:
-            self.logger.error(f"Unexpected error: {str(e)}")
-        finally:
-            f.close()
+            return
+
+        missing_headers = self.csv_headers - set(headers)
+        if missing_headers:
+            self.logger.error(
+                f"Missing required headers: {', '.join(missing_headers)}"
+            )
+            return
+
+        # Malformed rows raise MalformedCSVError: the import fails instead of keeping the rows before them.
+        for row in iter_csv_rows(reader):
+            if not any(field.strip() for field in row):
+                continue
+
+            row_data = {
+                headers[i]: row[i].strip()
+                for i in range(min(len(headers), len(row)))
+            }
+            if not row_data.get("asset"):
+                self.logger.warning(f"Row without asset skipped (CSV line {reader.line_num})")
+                continue
+
+            self.createAndAddHost(
+                name=row_data["asset"],
+                description=row_data.get("description", ""),
+                os=row_data.get("os", ""),
+                mac=row_data.get("mac_address", ""),
+            )
+
+    def _read_header(self, text):
+        """
+        Return the reader positioned after the header and the normalized header.
+        The delimiter is the one that splits out the required columns: csv.Sniffer fails on long values.
+        """
+        comma_separated = None
+        for delimiter in HEADER_DELIMITERS:
+            reader = csv.reader(StringIO(text), delimiter=delimiter)
+            header = next(iter_csv_rows(reader), None)
+            if header is None:
+                return None, []
+            headers = [h.strip().lower() for h in header]
+            if self.csv_headers <= set(headers):
+                return reader, headers
+            comma_separated = comma_separated or (reader, headers)
+        # No delimiter gives the required columns: report them as missing from the "," header.
+        return comma_separated
 
 
 def createPlugin(*args, **kwargs):

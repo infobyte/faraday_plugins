@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from faraday_plugins.plugins.repo.appscan_csv.plugin import Appscan_CSV_Plugin
+from faraday_plugins.plugins.repo.cobalt.plugin import CobaltPlugin
 from faraday_plugins.plugins.repo.faraday_csv.plugin import FaradayCSVPlugin, MalformedCSVError
+from faraday_plugins.plugins.repo.faradayasset_csv.plugin import AssetCSVPlugin
 from faraday_plugins.plugins.repo.faradaycredential_csv.plugin import CredentialCSVPlugin
 from faraday_plugins.plugins.repo.google_scc_csv.plugin import GoogleSCCCSV
 from faraday_plugins.plugins.repo.ip360.plugin import Ip360Plugin
@@ -67,6 +69,24 @@ def credential_csv_input(header="username,password,endpoint\n", broken_middle=Fa
     return report_lines(header, rows, broken_middle)
 
 
+def asset_csv_input(header="asset,description,os,mac_address\n", broken_middle=False):
+    rows = [f"10.0.0.{index},Server {index},Linux,00:00:00:00:00:0{index}\n" for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
+
+
+COBALT_HEADER = (
+    "Token,Tag,Title,Type,Description,StepsToReproduce,SuggestedFix,BrowserUrl,HttpRequest,"
+    "RefKey,ResearcherUrl,ReportUrl,CreatedAt\n"
+)
+
+
+def cobalt_input(header=COBALT_HEADER, broken_middle=False):
+    # IP addresses, so that resolving the hostname doesn't need DNS.
+    rows = [f"tok{index},TAG-{index},Finding {index},XSS,Desc,Steps,Fix,https://10.0.0.{index}/path,,"
+            f"REF-{index},,https://cobalt.example.com/{index},2024-01-0{index + 1}\n" for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
+
+
 def fixture_input(path, name_column, header=None, broken_middle=False):
     """The fixture's header and ROWS copies of its first finding, each with its own name."""
     text = path.read_text(encoding="utf-8-sig")
@@ -115,6 +135,9 @@ PLUGINS = [
                  id="google_scc_csv"),
     pytest.param(CredentialCSVPlugin, credential_csv_input, parse_text, "username,password,end\rpoint\n",
                  id="faradaycredential_csv"),
+    pytest.param(AssetCSVPlugin, asset_csv_input, parse_text, "asset,descr\ription,os,mac_address\n",
+                 id="faradayasset_csv"),
+    pytest.param(CobaltPlugin, cobalt_input, parse_text, "Token,Ta\rg,Title\n", id="cobalt"),
 ]
 
 
@@ -127,8 +150,10 @@ def default_csv_field_limit():
 
 
 def imported_vulns(plugin):
-    """The vulnerabilities, or the credentials of faradaycredential_csv, the plugin imported."""
+    """The vulnerabilities the plugin imported; the credentials of faradaycredential_csv, the hosts of faradayasset_csv."""
     data = json.loads(plugin.get_json())
+    if isinstance(plugin, AssetCSVPlugin):
+        return data["hosts"]
     vulns = list(data.get("credentials", []))
     for host in data["hosts"]:
         vulns.extend(host["vulnerabilities"])
@@ -236,3 +261,81 @@ class TestCredentialCSVThroughProcessReport:
         plugin.processReport(path)
 
         assert [(cred["username"], cred["password"]) for cred in imported_vulns(plugin)] == [("alice", "secret")]
+
+
+class TestAssetCSVThroughProcessReport:
+    def test_long_value_doesnt_hide_the_header(self, tmp_path):
+        # csv.Sniffer couldn't determine the delimiter of this file and nothing was imported.
+        path = tmp_path / "assets.csv"
+        long_description = "d" * 3000
+        path.write_text(f"asset,description,os,mac_address\n10.0.0.1,{long_description},Linux,\n10.0.0.2,Db,Linux,\n")
+        plugin = AssetCSVPlugin()
+
+        plugin.processReport(path)
+
+        hosts = imported_vulns(plugin)
+        assert [(host["ip"], host["description"]) for host in hosts] == [
+            ("10.0.0.1", long_description), ("10.0.0.2", "Db")]
+
+    def test_field_over_the_csv_limit_fails_the_import(self, tmp_path, default_csv_field_limit):
+        path = tmp_path / "assets.csv"
+        path.write_text("asset,description,os,mac_address\n10.0.0.1,Web,Linux,\n"
+                        f"10.0.0.2,{'d' * (CSV_DEFAULT_FIELD_LIMIT + 1)},Linux,\n10.0.0.3,Db,Linux,\n")
+        plugin = AssetCSVPlugin()
+
+        with pytest.raises(MalformedCSVError, match="after line 2: field larger than field limit"):
+            plugin.processReport(path)
+
+    @pytest.mark.parametrize("delimiter", [",", ";", "\t", "|"])
+    def test_delimiter_comes_from_the_header(self, tmp_path, delimiter):
+        path = tmp_path / "assets.csv"
+        lines = [["asset", "description", "os", "mac_address"], ["10.0.0.1", "Web", "Linux", "aa:bb"]]
+        path.write_text("".join(delimiter.join(line) + "\n" for line in lines))
+        plugin = AssetCSVPlugin()
+
+        plugin.processReport(path)
+
+        assert [(host["ip"], host["os"], host["mac"]) for host in imported_vulns(plugin)] == [
+            ("10.0.0.1", "Linux", "aa:bb")]
+
+    def test_rows_without_asset_are_skipped(self, tmp_path, caplog):
+        path = tmp_path / "assets.csv"
+        path.write_text("asset,description,os,mac_address\n,Orphan,Linux,\n10.0.0.1\n10.0.0.2,Db,Linux,\n")
+        plugin = AssetCSVPlugin()
+
+        plugin.processReport(path)
+
+        assert [host["ip"] for host in imported_vulns(plugin)] == ["10.0.0.1", "10.0.0.2"]
+        assert "Row without asset skipped (CSV line 2)" in caplog.text
+
+    def test_missing_required_column_imports_nothing(self, tmp_path, caplog):
+        path = tmp_path / "assets.csv"
+        path.write_text("asset,description\n10.0.0.1,Web\n")
+        plugin = AssetCSVPlugin()
+
+        plugin.processReport(path)
+
+        assert imported_vulns(plugin) == []
+        assert "Missing required headers" in caplog.text
+
+
+class TestCobaltThroughProcessReport:
+    def test_field_over_the_csv_limit_fails_the_import(self, tmp_path, default_csv_field_limit):
+        lines = cobalt_input().splitlines(keepends=True)
+        lines[2] = lines[2].replace(",Steps,", f",{'s' * (CSV_DEFAULT_FIELD_LIMIT + 1)},")
+        report = "".join(lines)
+        path = tmp_path / "cobalt.csv"
+        path.write_text(report)
+        plugin = CobaltPlugin()
+
+        with pytest.raises(MalformedCSVError, match="after line 2: field larger than field limit"):
+            plugin.processReport(path)
+
+    def test_short_row_imports(self, tmp_path):
+        path = tmp_path / "cobalt.csv"
+        path.write_text(cobalt_input() + "tok9,TAG-9\n")
+        plugin = CobaltPlugin()
+
+        plugin.processReport(path)
+
+        assert len(imported_vulns(plugin)) == ROWS
