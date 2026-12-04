@@ -12,7 +12,7 @@ import pytest
 from faraday_plugins.plugins.repo.appscan_csv.plugin import Appscan_CSV_Plugin
 from faraday_plugins.plugins.repo.faraday_csv.plugin import FaradayCSVPlugin, MalformedCSVError
 from faraday_plugins.plugins.repo.google_scc_csv.plugin import GoogleSCCCSV
-from faraday_plugins.plugins.repo.ip360.plugin import Ip360Parser
+from faraday_plugins.plugins.repo.ip360.plugin import Ip360Plugin
 from faraday_plugins.plugins.repo.tenableio_csv.plugin import TenableIOCSVExport
 
 DATA = Path.cwd() / "tests" / "data"
@@ -20,119 +20,158 @@ DATA = Path.cwd() / "tests" / "data"
 # An unquoted carriage return inside a field: csv raises "new-line character seen in unquoted field"
 # when the text isn't read with universal newlines (parseOutputString callers pass it as is).
 BROKEN_FIELD = "broken\rfield"
+ROWS = 3
 
 FARADAY_CSV_HEADER = "ip,hostnames,cf_note,name,desc,severity\n"
+APPSCAN_PREAMBLE = "HCL AppScan on Cloud\n" + "\n" * 14
 APPSCAN_HEADER = (
     "Issue Id,Severity,Issue Type Name,Remediation,Threat Class,Security Risk,Cause,Cwe,Cve,Location,"
     "Date Created,Line,Calling Method,Source File,Resolution,Description\n"
 )
+IP360_HEADER = (
+    "IP,OS,NetBIOS Name,NetBIOS Domain,Port,Vulnerability,Description,Remediation,CVE,"
+    "Vulnerability ID,Risk,Skill,CVSS V2,CVSS V3\n"
+)
 
 
-def three_lines_with_broken_middle(lines):
-    return lines[0] + lines[1] + BROKEN_FIELD + "," + lines[1] + lines[1]
+def report_lines(header, rows, broken_middle, delimiter=","):
+    """The header and the rows; with broken_middle, the middle row starts with an unquoted carriage return."""
+    lines = [header] + rows
+    if broken_middle:
+        lines[2] = BROKEN_FIELD + delimiter + lines[2]
+    return "".join(lines)
 
 
-def faraday_csv_report():
-    row = "10.0.0.1,,,Vuln,Description,high\n"
-    return three_lines_with_broken_middle([FARADAY_CSV_HEADER, row])
+def faraday_csv_input(header=FARADAY_CSV_HEADER, broken_middle=False):
+    rows = [f"10.0.0.{index},,,Vuln {index},Description,high\n" for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
 
 
-def appscan_report():
-    # The plugin skips the first 15 lines of the export (report, application and counter attributes).
-    preamble = "HCL AppScan on Cloud\n" + "\n" * 14
-    row = "id-1,High,Issue,Fix it,Class,Risk,Cause,79,,/app/file.py,2022-06-30T09:42:55Z,1,main,,,Desc\n"
-    return preamble + three_lines_with_broken_middle([APPSCAN_HEADER, row])
+def appscan_input(header=APPSCAN_HEADER, broken_middle=False):
+    rows = [f"id-{index},High,Issue {index},Fix it,Class,Risk,Cause,79,,/app/file.py,,1,main,,,Desc\n"
+            for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
 
 
-def fixture_report(path):
-    """The fixture's header and first finding, a malformed line and the finding again."""
+def ip360_input(header=IP360_HEADER, broken_middle=False):
+    rows = [f"10.0.0.{index},Linux,host,domain,80/tcp,Vuln {index},Desc,Fix it,CVE-2021-1234,{index},High,Low,5.0,6.0\n"
+            for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
+
+
+def fixture_input(path, name_column, header=None, broken_middle=False):
+    """The fixture's header and ROWS copies of its first finding, each with its own name."""
     text = path.read_text(encoding="utf-8-sig")
     delimiter = max((",", ";"), key=text.splitlines()[0].count)
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    header = next(reader)
+    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
     # Some exports (Google SCC) separate findings with empty rows.
-    finding = next(row for row in reader if any(row))
-    output = io.StringIO()
-    writer = csv.writer(output, delimiter=delimiter, lineterminator="\n")
-    writer.writerows([header, finding])
-    output.write(BROKEN_FIELD + delimiter + "\n")
-    writer.writerow(finding)
-    return output.getvalue()
+    finding = next(row for row in reader if any(row.values()))
+    rows = []
+    for index in range(ROWS):
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=reader.fieldnames, delimiter=delimiter, lineterminator="\n")
+        writer.writerow({**finding, name_column: f"{finding[name_column]} {index}"})
+        rows.append(output.getvalue())
+    if header is None:
+        header = delimiter.join(reader.fieldnames) + "\n"
+    return report_lines(header, rows, broken_middle, delimiter)
 
 
-def imported_hosts(plugin):
-    return json.loads(plugin.get_json())["hosts"]
+def tenableio_input(header=None, broken_middle=False):
+    return fixture_input(DATA / "tenableio" / "tenableio_csv_export.csv", "Name", header, broken_middle)
 
 
-class TestMalformedRowsFailTheImport:
-    @pytest.mark.parametrize("plugin_class, fixture", [
-        pytest.param(TenableIOCSVExport, DATA / "tenableio" / "tenableio_csv_export.csv", id="tenableio_csv"),
-        pytest.param(GoogleSCCCSV, DATA / "google_scc" / "google_scc_export.csv", id="google_scc_csv"),
-    ])
-    def test_text_plugins_raise_with_the_line_of_the_malformed_row(self, plugin_class, fixture):
-        report = fixture_report(fixture)
+def google_scc_input(header=None, broken_middle=False):
+    return fixture_input(DATA / "google_scc" / "google_scc_export.csv", "finding.category", header, broken_middle)
+
+
+def parse_text(plugin, report):
+    plugin.parseOutputString(report)
+
+
+def parse_stream(plugin, report):
+    # faraday_csv and appscan_csv read the opened file line by line (appscan_csv after its 15 preamble lines).
+    plugin.parseOutputString(io.StringIO(report))
+
+
+def parse_bytes(plugin, report):
+    plugin.parseOutputString(report.encode())
+
+
+PLUGINS = [
+    pytest.param(FaradayCSVPlugin, faraday_csv_input, parse_stream, "ip,na\rme,desc\n", id="faraday_csv"),
+    pytest.param(Appscan_CSV_Plugin, appscan_input, parse_stream, "Issue Id,Issue Type\r Name\n", id="appscan_csv"),
+    pytest.param(Ip360Plugin, ip360_input, parse_bytes, "IP,Vulner\rability,Port\n", id="ip360"),
+    pytest.param(TenableIOCSVExport, tenableio_input, parse_text, "IP Address,Na\rme\n", id="tenableio_csv"),
+    pytest.param(GoogleSCCCSV, google_scc_input, parse_text, "finding.name;finding.cate\rgory\n",
+                 id="google_scc_csv"),
+]
+
+
+def imported_vulns(plugin):
+    vulns = []
+    for host in json.loads(plugin.get_json())["hosts"]:
+        vulns.extend(host["vulnerabilities"])
+        for service in host["services"]:
+            vulns.extend(service["vulnerabilities"])
+    return vulns
+
+
+@pytest.mark.parametrize("plugin_class, build_input, parse, malformed_header", PLUGINS)
+class TestMalformedCSV:
+    def test_valid_report_imports_every_row(self, plugin_class, build_input, parse, malformed_header):
+        plugin = plugin_class()
+
+        parse(plugin, build_input())
+
+        assert len(imported_vulns(plugin)) == ROWS
+
+    def test_malformed_row_fails_the_import_with_its_line(self, plugin_class, build_input, parse, malformed_header):
+        report = build_input(broken_middle=True)
         lines_before_error = report.split(BROKEN_FIELD)[0].count("\n")
         plugin = plugin_class()
 
         with pytest.raises(MalformedCSVError,
                            match=f"after line {lines_before_error}: new-line character seen in unquoted field"):
-            plugin.parseOutputString(report)
+            parse(plugin, report)
 
-    @pytest.mark.parametrize("plugin_class, report", [
-        pytest.param(FaradayCSVPlugin, faraday_csv_report(), id="faraday_csv"),
-        pytest.param(Appscan_CSV_Plugin, appscan_report(), id="appscan_csv"),
-    ])
-    def test_stream_plugins_raise_with_the_line_of_the_malformed_row(self, plugin_class, report):
+    def test_malformed_header_fails_the_import(self, plugin_class, build_input, parse, malformed_header):
         plugin = plugin_class()
-        lines = io.StringIO(report)
-        if plugin_class is Appscan_CSV_Plugin:
-            # Same as its _parse_filename: the CSV starts after the export preamble.
-            for _ in range(15):
-                next(lines)
 
-        with pytest.raises(MalformedCSVError, match="after line 2: new-line character seen in unquoted field"):
-            plugin.parseOutputString(lines)
+        with pytest.raises(MalformedCSVError, match="new-line character seen in unquoted field"):
+            parse(plugin, build_input(header=malformed_header))
 
-    def test_ip360_raises_with_the_line_of_the_malformed_row(self):
-        header = "IP,OS,NetBIOS Name,NetBIOS Domain,Port,Vulnerability,Vulnerability ID,Risk,Skill,CVSS V2,CVSS V3\n"
-        row = "10.0.0.1,Linux,host,domain,80/tcp,Vuln,1,High,Low,5.0,6.0\n"
-        parser = Ip360Parser(three_lines_with_broken_middle([header, row]).encode())
+        assert imported_vulns(plugin) == []
 
-        with pytest.raises(MalformedCSVError, match="after line 2: new-line character seen in unquoted field"):
-            parser.parse()
-
-    def test_malformed_header_raises(self):
-        plugin = TenableIOCSVExport()
-
-        with pytest.raises(MalformedCSVError, match="Malformed CSV header: new-line character"):
-            plugin.parseOutputString("IP Address,Na\rme\n10.0.0.1,Vuln\n")
-
-    def test_error_is_a_csv_error_for_callers_that_catch_it(self):
-        plugin = TenableIOCSVExport()
+    def test_error_is_a_csv_error_for_callers_that_catch_it(self, plugin_class, build_input, parse, malformed_header):
+        plugin = plugin_class()
 
         with pytest.raises(csv.Error):
-            plugin.parseOutputString(fixture_report(DATA / "tenableio" / "tenableio_csv_export.csv"))
+            parse(plugin, build_input(broken_middle=True))
 
+
+class TestMalformedCSVThroughProcessReport:
     @pytest.mark.parametrize("plugin_class, report", [
-        pytest.param(FaradayCSVPlugin, FARADAY_CSV_HEADER + "10.0.0.1,,,Vuln,Description,high\n", id="faraday_csv"),
-        pytest.param(Appscan_CSV_Plugin,
-                     "HCL AppScan on Cloud\n" + "\n" * 14 + APPSCAN_HEADER
-                     + "id-1,High,Issue,Fix it,Class,Risk,Cause,79,,/app/file.py,,1,main,,,Desc\n",
-                     id="appscan_csv"),
+        pytest.param(FaradayCSVPlugin, faraday_csv_input(), id="faraday_csv"),
+        pytest.param(Appscan_CSV_Plugin, APPSCAN_PREAMBLE + appscan_input(), id="appscan_csv"),
     ])
-    def test_report_with_invalid_utf8_fails_through_process_report(self, tmp_path, plugin_class, report):
+    def test_report_with_invalid_utf8_fails_the_import(self, tmp_path, plugin_class, report):
         path = tmp_path / "report.csv"
-        path.write_bytes(report.encode() + b"10.0.0.2,\xff\xfe,,Vuln,Description,high\n")
+        path.write_bytes(report.encode() + b"10.0.0.9,\xff\xfe,,Vuln,Description,high\n")
         plugin = plugin_class()
 
         with pytest.raises(MalformedCSVError, match="'utf-8' codec can't decode"):
             plugin.processReport(path)
 
-    def test_valid_report_still_imports_through_process_report(self, tmp_path):
+    @pytest.mark.parametrize("plugin_class, report", [
+        pytest.param(FaradayCSVPlugin, faraday_csv_input(), id="faraday_csv"),
+        pytest.param(Appscan_CSV_Plugin, APPSCAN_PREAMBLE + appscan_input(), id="appscan_csv"),
+    ])
+    def test_valid_report_imports_every_row(self, tmp_path, plugin_class, report):
         path = tmp_path / "report.csv"
-        path.write_text(FARADAY_CSV_HEADER + "10.0.0.1,,,Vuln,Description,high\n10.0.0.2,,,Vuln,Description,high\n")
-        plugin = FaradayCSVPlugin()
+        path.write_text(report)
+        plugin = plugin_class()
 
         plugin.processReport(path)
 
-        assert sorted(host["ip"] for host in imported_hosts(plugin)) == ["10.0.0.1", "10.0.0.2"]
+        assert len(imported_vulns(plugin)) == ROWS

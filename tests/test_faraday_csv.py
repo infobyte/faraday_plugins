@@ -5,6 +5,8 @@ import os
 from pprint import pprint
 from pathlib import Path
 
+import pytest
+
 from faraday_plugins.plugins.manager import PluginsManager, ReportAnalyzer
 from faraday_plugins.plugins.repo.faraday_csv.plugin import FaradayCSVPlugin
 
@@ -79,39 +81,56 @@ def test_boolean_fields_when_uppercase():
     assert plugin_json['hosts'][0]['vulnerabilities'][0]['impact']['integrity'] is True
 
 
-class TestListColumns:
-    def test_python_lists_from_the_faraday_export_are_imported(self, tmp_path):
-        host = import_row(tmp_path, hostnames="['a.example.com', 'b.example.com']", host_tags="['h1']",
-                          service_tags="['s1']", refs="[{'type': 'other', 'name': 'https://ref'}]",
-                          cve="['CVE-2021-1234']", tags="['t1', 't2']", policyviolations="['pci']")
+IMPORTED_LIST = {
+    "hostnames": lambda host: host["hostnames"],
+    "host_tags": lambda host: host["tags"],
+    "service_tags": lambda host: host["services"][0]["tags"],
+    "refs": lambda host: ref_names(service_vuln(host)),
+    "cve": lambda host: service_vuln(host)["cve"],
+    "tags": lambda host: service_vuln(host)["tags"],
+    "policyviolations": lambda host: service_vuln(host)["policyviolations"],
+}
+TWO_VALUES = ["CVE-2021-1234", "CVE-2022-5678"]
 
-        vuln = service_vuln(host)
-        assert host["hostnames"] == ["a.example.com", "b.example.com"]
-        assert host["tags"] == ["h1"]
-        assert host["services"][0]["tags"] == ["s1"]
-        assert ref_names(vuln) == ["https://ref"]
-        assert vuln["cve"] == ["CVE-2021-1234"]
-        assert vuln["tags"] == ["t1", "t2"]
-        assert vuln["policyviolations"] == ["pci"]
 
-    def test_comma_separated_values_are_kept_and_logged(self, tmp_path, caplog):
+@pytest.mark.parametrize("column", LIST_COLUMNS)
+class TestEveryListColumn:
+    def test_python_list(self, tmp_path, column):
+        host = import_row(tmp_path, **{column: repr(TWO_VALUES)})
+
+        assert IMPORTED_LIST[column](host) == TWO_VALUES
+
+    def test_comma_separated_text_is_split_and_logged(self, tmp_path, caplog, column):
         with caplog.at_level(logging.WARNING):
-            host = import_row(tmp_path, hostnames="a.example.com, b.example.com", refs="CVE-1, CVE-2",
-                              cve="CVE-2021-1234, CVE-2022-5678", tags="web, internal")
+            host = import_row(tmp_path, **{column: ", ".join(TWO_VALUES)})
 
-        vuln = service_vuln(host)
-        assert host["hostnames"] == ["a.example.com", "b.example.com"]
-        assert ref_names(vuln) == ["CVE-1", "CVE-2"]
-        assert vuln["cve"] == ["CVE-2021-1234", "CVE-2022-5678"]
-        assert vuln["tags"] == ["web", "internal"]
-        assert "Column refs isn't a list" in caplog.text
+        assert IMPORTED_LIST[column](host) == TWO_VALUES
+        assert f"Column {column} isn't a list" in caplog.text
 
-    def test_literal_that_is_not_a_list_is_kept_as_text(self, tmp_path):
-        host = import_row(tmp_path, refs="5", tags="1.5", host_tags="{'a': 1}", hostnames="None")
+    def test_literal_that_is_not_a_list_is_kept_as_text(self, tmp_path, caplog, column):
+        with caplog.at_level(logging.WARNING):
+            host = import_row(tmp_path, **{column: "5"})
 
-        vuln = service_vuln(host)
-        assert ref_names(vuln) == ["5"]
-        assert vuln["tags"] == ["1.5"]
+        # The plugin base only keeps values that look like a CVE id in the cve list.
+        assert IMPORTED_LIST[column](host) == ([] if column == "cve" else ["5"])
+        assert f"Column {column} isn't a list" in caplog.text
+
+    def test_empty_is_an_empty_list(self, tmp_path, column):
+        host = import_row(tmp_path, **{column: ""})
+
+        assert IMPORTED_LIST[column](host) == []
+
+
+class TestListColumns:
+    def test_refs_from_the_faraday_export_keep_their_dicts(self, tmp_path):
+        host = import_row(tmp_path, refs="[{'type': 'other', 'name': 'https://ref'}]")
+
+        assert service_vuln(host)["refs"] == [{"type": "other", "name": "https://ref"}]
+
+    def test_literal_that_is_not_a_list_or_number_is_kept_as_text(self, tmp_path):
+        host = import_row(tmp_path, tags="1.5", host_tags="{'a': 1}", hostnames="None")
+
+        assert service_vuln(host)["tags"] == ["1.5"]
         assert host["tags"] == ["{'a': 1}"]
         assert host["hostnames"] == ["None"]
 
@@ -126,14 +145,6 @@ class TestListColumns:
         vuln = service_vuln(host)
         assert vuln["tags"] == ["1", "x"]
         assert ref_names(vuln) == ["2"]
-
-    def test_empty_columns_are_empty_lists(self, tmp_path):
-        host = import_row(tmp_path)
-
-        vuln = service_vuln(host)
-        assert host["hostnames"] == []
-        assert vuln["refs"] == []
-        assert vuln["tags"] == []
 
     def test_too_complex_literal_is_kept_as_text(self, tmp_path):
         host = import_row(tmp_path, hostnames=TOO_COMPLEX_LITERAL)
