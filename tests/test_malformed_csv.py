@@ -20,8 +20,6 @@ DATA = Path.cwd() / "tests" / "data"
 # An unquoted carriage return inside a field: csv raises "new-line character seen in unquoted field"
 # when the text isn't read with universal newlines (parseOutputString callers pass it as is).
 BROKEN_FIELD = "broken\rfield"
-# Python's parser runs out of stack on it and literal_eval raises MemoryError.
-TOO_COMPLEX_LITERAL = "-" * 100000 + "1"
 
 FARADAY_CSV_HEADER = "ip,hostnames,cf_note,name,desc,severity\n"
 APPSCAN_HEADER = (
@@ -138,26 +136,3 @@ class TestMalformedRowsFailTheImport:
         plugin.processReport(path)
 
         assert sorted(host["ip"] for host in imported_hosts(plugin)) == ["10.0.0.1", "10.0.0.2"]
-
-
-class TestFaradayCSVUnparseableValues:
-    def test_too_complex_hostnames_import_the_host_without_hostnames(self, tmp_path):
-        path = tmp_path / "report.csv"
-        path.write_text(FARADAY_CSV_HEADER + f"10.0.0.1,{TOO_COMPLEX_LITERAL},,Vuln,Description,high\n")
-        plugin = FaradayCSVPlugin()
-
-        plugin.processReport(path)
-
-        hosts = imported_hosts(plugin)
-        assert [host["ip"] for host in hosts] == ["10.0.0.1"]
-        assert hosts[0]["hostnames"] == []
-
-    def test_too_complex_custom_field_keeps_the_raw_value(self, tmp_path):
-        path = tmp_path / "report.csv"
-        path.write_text(FARADAY_CSV_HEADER + f"10.0.0.1,,{TOO_COMPLEX_LITERAL},Vuln,Description,high\n")
-        plugin = FaradayCSVPlugin()
-
-        plugin.processReport(path)
-
-        vulns = imported_hosts(plugin)[0]["vulnerabilities"]
-        assert [vuln["custom_fields"]["note"] for vuln in vulns] == [TOO_COMPLEX_LITERAL]

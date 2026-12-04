@@ -21,14 +21,6 @@ class MalformedCSVError(csv.Error):
     """The report isn't valid CSV. Raised so Faraday marks the import as failed instead of importing part of it."""
 
 
-def safe_literal_eval(value, default=None):
-    """literal_eval() that returns ``default`` if the value can't be parsed."""
-    try:
-        return literal_eval(value) if value else default
-    except LITERAL_EVAL_ERRORS:
-        return default
-
-
 def read_csv_header(reader):
     """Return the DictReader header, raising MalformedCSVError if it can't be read."""
     try:
@@ -215,12 +207,12 @@ class CSVParser:
         self.data['target'] = row['target']
         for item in self.host_data:
             if item == "hostnames":
-                self.data[item] = self.build_hostnames_list(row)
+                self.data[item] = self.parse_list_field(item, row.get(item))
                 continue
 
             if item in row:
                 if item == "host_tags":
-                    self.data[item] = safe_literal_eval(row[item], [])
+                    self.data[item] = self.parse_list_field(item, row[item])
                 else:
                     self.data[item] = row[item]
             else:
@@ -237,7 +229,7 @@ class CSVParser:
                         self.data[item] = "open"
                         continue
                 elif item == 'service_tags':
-                    self.data[item] = safe_literal_eval(row[item], [])
+                    self.data[item] = self.parse_list_field(item, row[item])
                     continue
                 self.data[item] = row[item]
             else:
@@ -264,7 +256,7 @@ class CSVParser:
                     impact = re.match(r"impact_(\w+)", item).group(1)
                     impact_dict[impact] = True if row[item].capitalize() == "True" else False
                 elif item in ["refs", "policyviolations", "cve", "tags"]:
-                    self.data[item] = safe_literal_eval(row[item], [])
+                    self.data[item] = self.parse_list_field(item, row[item])
                 elif "confirmed" in item:
                     self.data[item] = True if row[item].capitalize() == "True" else False
                 else:
@@ -275,14 +267,25 @@ class CSVParser:
         self.data['impact'] = impact_dict
         self.data['custom_fields'] = self.parse_custom_fields(row, custom_fields_names)
 
-    def build_hostnames_list(self, row):
-        hostnames = []
-        if "hostnames" in row:
-            try:
-                hostnames = literal_eval(row['hostnames'])
-            except LITERAL_EVAL_ERRORS:
-                self.logger.error("Hostname not valid. Faraday will set it as empty.")
-        return hostnames
+    def parse_list_field(self, field, value):
+        """
+        Parse a list column, written by the Faraday export as a Python list (e.g. "['a', 'b']").
+        Anything else is kept as comma separated values instead of being dropped.
+        """
+        if not value or not value.strip():
+            return []
+        try:
+            parsed = literal_eval(value)
+        except LITERAL_EVAL_ERRORS:
+            parsed = None
+        if isinstance(parsed, str):
+            parsed = [parsed]
+        if not isinstance(parsed, (list, tuple, set)):
+            self.logger.warning("Column %s isn't a list, importing it as comma separated values", field)
+            return [item.strip() for item in value.split(",") if item.strip()]
+        # The export writes refs as {'name': ..., 'type': ...} dicts; every other list holds strings.
+        return [item if isinstance(item, str) or (field == "refs" and isinstance(item, dict)) else str(item)
+                for item in parsed]
 
     @staticmethod
     def parse_vuln_impact(impact):
