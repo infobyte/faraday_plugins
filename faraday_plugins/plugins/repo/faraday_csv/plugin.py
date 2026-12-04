@@ -7,6 +7,7 @@ See the file 'doc/LICENSE' for the license information
 import sys
 import re
 import csv
+import json
 from ast import literal_eval
 
 # Local application imports
@@ -19,6 +20,20 @@ LITERAL_EVAL_ERRORS = (ValueError, SyntaxError, TypeError, MemoryError, Recursio
 
 class MalformedCSVError(csv.Error):
     """The report isn't valid CSV. Raised so Faraday marks the import as failed instead of importing part of it."""
+
+
+def is_json_serializable(value):
+    """literal_eval() also builds sets, complex numbers and bytes, which can't be sent to Faraday."""
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def is_true(value):
+    """Boolean columns hold "True"/"False" in any case; a missing or short-row value is False."""
+    return (value or "").strip().capitalize() == "True"
 
 
 def read_csv_header(reader):
@@ -246,7 +261,7 @@ class CSVParser:
         }
 
         if "web_vulnerability" in row:
-            self.data['web_vulnerability'] = True if row['web_vulnerability'].capitalize() == "True" else False
+            self.data['web_vulnerability'] = is_true(row['web_vulnerability'])
         else:
             self.data['web_vulnerability'] = False
 
@@ -254,13 +269,16 @@ class CSVParser:
             if item in row:
                 if "impact_" in item:
                     impact = re.match(r"impact_(\w+)", item).group(1)
-                    impact_dict[impact] = True if row[item].capitalize() == "True" else False
+                    impact_dict[impact] = is_true(row[item])
                 elif item in ["refs", "policyviolations", "cve", "tags"]:
                     self.data[item] = self.parse_list_field(item, row[item])
-                elif "confirmed" in item:
-                    self.data[item] = True if row[item].capitalize() == "True" else False
+                elif item == "confirmed":
+                    self.data[item] = is_true(row[item])
                 else:
                     self.data[item] = row[item]
+            elif item == "confirmed":
+                # The server rejects the whole report if confirmed is null.
+                self.data[item] = False
             else:
                 self.data[item] = None
 
@@ -283,9 +301,14 @@ class CSVParser:
         if not isinstance(parsed, (list, tuple, set)):
             self.logger.warning("Column %s isn't a list, importing it as comma separated values", field)
             return [item.strip() for item in value.split(",") if item.strip()]
+        return [item if self.is_list_item(field, item) else str(item) for item in parsed]
+
+    @staticmethod
+    def is_list_item(field, item):
+        if isinstance(item, str):
+            return True
         # The export writes refs as {'name': ..., 'type': ...} dicts; every other list holds strings.
-        return [item if isinstance(item, str) or (field == "refs" and isinstance(item, dict)) else str(item)
-                for item in parsed]
+        return field == "refs" and isinstance(item, dict) and is_json_serializable(item)
 
     @staticmethod
     def parse_vuln_impact(impact):
@@ -307,9 +330,10 @@ class CSVParser:
         for cf_name in custom_fields_names:
             cf_value = row["cf_" + cf_name]
             try:
-                custom_fields[cf_name] = literal_eval(cf_value)
+                value = literal_eval(cf_value)
             except LITERAL_EVAL_ERRORS:
-                custom_fields[cf_name] = cf_value
+                value = cf_value
+            custom_fields[cf_name] = value if is_json_serializable(value) else cf_value
 
         return custom_fields
 

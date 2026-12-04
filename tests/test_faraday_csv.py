@@ -157,3 +157,49 @@ class TestCustomFields:
         host = import_row(tmp_path, cf_note=TOO_COMPLEX_LITERAL)
 
         assert service_vuln(host)["custom_fields"]["note"] == TOO_COMPLEX_LITERAL
+
+    @pytest.mark.parametrize("literal", ["{1, 2}", "1j", "b'raw'", "1e999", "[{1, 2}]"])
+    def test_literal_without_a_json_form_keeps_the_raw_value(self, tmp_path, literal):
+        host = import_row(tmp_path, cf_note=literal)
+
+        assert service_vuln(host)["custom_fields"]["note"] == literal
+
+
+class TestOptionalVulnColumns:
+    def test_minimal_report_has_every_field_the_server_requires(self, tmp_path):
+        path = tmp_path / "report.csv"
+        path.write_text("ip,name,desc\n10.0.0.1,Vuln,Description\n")
+        plugin = FaradayCSVPlugin()
+
+        plugin.processReport(path)
+
+        vuln = json.loads(plugin.get_json())["hosts"][0]["vulnerabilities"][0]
+        assert vuln["confirmed"] is False
+        assert vuln["impact"] == {"accountability": False, "confidentiality": False,
+                                  "availability": False, "integrity": False}
+
+    def test_short_row_imports_with_false_booleans(self, tmp_path):
+        path = tmp_path / "report.csv"
+        path.write_text("ip,name,desc,confirmed,impact_integrity,web_vulnerability\n10.0.0.1,Vuln,Description\n")
+        plugin = FaradayCSVPlugin()
+
+        plugin.processReport(path)
+
+        vuln = json.loads(plugin.get_json())["hosts"][0]["vulnerabilities"][0]
+        assert vuln["confirmed"] is False
+        assert vuln["impact"]["integrity"] is False
+        assert vuln["type"] == "Vulnerability"
+
+    @pytest.mark.parametrize("value, expected", [("TRUE", True), ("true", True), (" True ", True),
+                                                 ("False", False), ("yes", False), ("", False)])
+    def test_confirmed_column(self, tmp_path, value, expected):
+        host = import_row(tmp_path, confirmed=value)
+
+        assert service_vuln(host)["confirmed"] is expected
+
+
+class TestRefsWithoutAJsonForm:
+    def test_ref_dict_with_a_set_is_kept_as_text(self, tmp_path):
+        host = import_row(tmp_path, refs="[{'name': {1}}]")
+
+        assert ref_names(service_vuln(host)) == ["{'name': {1}}"]
