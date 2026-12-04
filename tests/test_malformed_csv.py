@@ -331,9 +331,32 @@ class TestCobaltThroughProcessReport:
         with pytest.raises(MalformedCSVError, match="after line 2: field larger than field limit"):
             plugin.processReport(path)
 
-    def test_short_row_imports(self, tmp_path):
+    def test_short_row_with_url_imports(self, tmp_path):
+        # Ends after BrowserUrl: HttpRequest, RefKey, ResearcherUrl, ReportUrl and CreatedAt are missing.
+        path = tmp_path / "cobalt.csv"
+        path.write_text(cobalt_input() + "tok9,TAG-9,Short,XSS,Desc,Steps,Fix,https://10.0.0.9/short\n")
+        plugin = CobaltPlugin()
+
+        plugin.processReport(path)
+
+        vulns = imported_vulns(plugin)
+        assert len(vulns) == ROWS + 1
+        short = next(vuln for vuln in vulns if vuln["name"] == "Short")
+        assert short["refs"] == []
+        assert short["request"] == "https://10.0.0.9/short"
+
+    def test_short_row_without_url_is_skipped(self, tmp_path):
         path = tmp_path / "cobalt.csv"
         path.write_text(cobalt_input() + "tok9,TAG-9\n")
+        plugin = CobaltPlugin()
+
+        plugin.processReport(path)
+
+        assert len(imported_vulns(plugin)) == ROWS
+
+    def test_row_with_extra_fields_imports(self, tmp_path):
+        path = tmp_path / "cobalt.csv"
+        path.write_text(cobalt_input().rstrip("\n") + ",extra,'quoted\n")
         plugin = CobaltPlugin()
 
         plugin.processReport(path)

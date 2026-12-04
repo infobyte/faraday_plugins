@@ -37,7 +37,8 @@ class CobaltParser:
     """
     def __init__(self, output):
 
-        reader = csv.DictReader(io.StringIO(output))
+        # Exports drop the empty trailing columns: read them as "" instead of None.
+        reader = csv.DictReader(io.StringIO(output), restval="")
         self.headers = read_csv_header(reader)
         self.rows = []
         # Malformed rows raise MalformedCSVError: the import fails instead of importing nothing.
