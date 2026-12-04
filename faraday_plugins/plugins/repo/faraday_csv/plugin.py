@@ -48,7 +48,8 @@ def iter_csv_rows(reader):
     """Yield the rows of a csv reader, raising MalformedCSVError with the line of the malformed data."""
     iterator = iter(reader)
     # csv.reader counts the malformed line in line_num and DictReader doesn't: keep the last good line.
-    lines_read = reader.line_num
+    # Any iterable of rows is accepted; one without line_num reports line 0.
+    lines_read = getattr(reader, "line_num", 0)
     while True:
         try:
             row = next(iterator)
@@ -56,7 +57,7 @@ def iter_csv_rows(reader):
             return
         except CSV_ERRORS as e:
             raise MalformedCSVError(f"Malformed CSV after line {lines_read}: {e}") from e
-        lines_read = reader.line_num
+        lines_read = getattr(reader, "line_num", lines_read)
         yield row
 
 
