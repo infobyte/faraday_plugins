@@ -7,7 +7,6 @@ See the file 'doc/LICENSE' for the license information
 import sys
 import re
 import csv
-import logging
 from ast import literal_eval
 
 # Local application imports
@@ -15,27 +14,31 @@ from faraday_plugins.plugins.plugin import PluginCSVFormat
 
 
 CSV_ERRORS = (csv.Error, UnicodeDecodeError)
+LITERAL_EVAL_ERRORS = (ValueError, SyntaxError, TypeError, MemoryError, RecursionError)
+
+
+class MalformedCSVError(csv.Error):
+    """The report isn't valid CSV. Raised so Faraday marks the import as failed instead of importing part of it."""
 
 
 def safe_literal_eval(value, default=None):
     """literal_eval() that returns ``default`` if the value can't be parsed."""
     try:
         return literal_eval(value) if value else default
-    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+    except LITERAL_EVAL_ERRORS:
         return default
 
 
-def safe_fieldnames(reader, logger=None):
-    """Return the DictReader header, or None if it can't be read."""
+def read_csv_header(reader):
+    """Return the DictReader header, raising MalformedCSVError if it can't be read."""
     try:
         return reader.fieldnames
     except CSV_ERRORS as e:
-        (logger or logging.getLogger(__name__)).error("Malformed CSV header: %s", e)
-        return None
+        raise MalformedCSVError(f"Malformed CSV header: {e}") from e
 
 
-def safe_csv_rows(reader, logger=None):
-    """Yield the rows of a csv reader, stopping (and logging) on malformed data."""
+def iter_csv_rows(reader):
+    """Yield the rows of a csv reader, raising MalformedCSVError with the line of the malformed data."""
     iterator = iter(reader)
     while True:
         try:
@@ -43,8 +46,7 @@ def safe_csv_rows(reader, logger=None):
         except StopIteration:
             return
         except CSV_ERRORS as e:
-            (logger or logging.getLogger(__name__)).error("Malformed CSV, remaining rows skipped: %s", e)
-            return
+            raise MalformedCSVError(f"Malformed CSV after line {reader.line_num}: {e}") from e
         yield row
 
 
@@ -108,8 +110,8 @@ class CSVParser:
         items = []
         csv.field_size_limit(sys.maxsize)
         reader = csv.DictReader(output, delimiter=',')
-        fieldnames = safe_fieldnames(reader, self.logger)
-        if fieldnames is None:
+        fieldnames = read_csv_header(reader)
+        if not fieldnames:
             return items
         obj_to_import = self.check_objects_to_import(fieldnames)
         if not obj_to_import:
@@ -119,7 +121,7 @@ class CSVParser:
             index = reader.fieldnames.index('ip')
             reader.fieldnames[index] = "target"
         custom_fields_names = self.get_custom_fields_names(reader.fieldnames)
-        for row in safe_csv_rows(reader, self.logger):
+        for row in iter_csv_rows(reader):
             self.data = {
                 'row_with_service': False,
                 'row_with_vuln': False
@@ -278,7 +280,7 @@ class CSVParser:
         if "hostnames" in row:
             try:
                 hostnames = literal_eval(row['hostnames'])
-            except (ValueError, SyntaxError):
+            except LITERAL_EVAL_ERRORS:
                 self.logger.error("Hostname not valid. Faraday will set it as empty.")
         return hostnames
 
@@ -303,7 +305,7 @@ class CSVParser:
             cf_value = row["cf_" + cf_name]
             try:
                 custom_fields[cf_name] = literal_eval(cf_value)
-            except (ValueError, SyntaxError):
+            except LITERAL_EVAL_ERRORS:
                 custom_fields[cf_name] = cf_value
 
         return custom_fields
