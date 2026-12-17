@@ -10,6 +10,7 @@ import pytest
 
 from faraday_plugins.plugins.repo.faraday_csv.plugin import FaradayCSVPlugin
 from faraday_plugins.plugins.repo.google_scc_csv.plugin import GoogleSCCCSV
+from faraday_plugins.plugins.repo.ip360.plugin import Ip360Plugin
 from faraday_plugins.plugins.repo.orca_csv.plugin import OrcaCSV
 from faraday_plugins.plugins.repo.securityscorecard_csv.plugin import SecScoreCard
 from faraday_plugins.plugins.repo.tenableio_csv.plugin import TenableIOCSVExport
@@ -26,6 +27,7 @@ PLUGINS = [
     pytest.param(FaradayCSVPlugin, DATA / "dummy_faraday_csv_report.csv", "name", "data", id="faraday_csv"),
     pytest.param(GoogleSCCCSV, DATA / "google_scc" / "google_scc_export.csv",
                  "finding.category", "finding.description", id="google_scc_csv"),
+    pytest.param(Ip360Plugin, DATA / "ip360" / "ip360_report.csv", "Vulnerability", "Description", id="ip360"),
     pytest.param(OrcaCSV, DATA / "orca" / "orca_discovery_export.csv", "Name", "Description", id="orca_csv"),
     pytest.param(SecScoreCard, DATA / "securityscorecard" / "securityscorecard_issues.csv",
                  "ISSUE TYPE TITLE", "DATA", id="securityscorecard_csv"),

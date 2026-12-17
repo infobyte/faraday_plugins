@@ -1,0 +1,2 @@
+IP,OS,NetBIOS Name,NetBIOS Domain,Port,Vulnerability,Description,Remediation,CVE,Vulnerability ID,Risk,Skill,CVSS V2,CVSS V3
+192.0.2.10,Linux,host01,WORKGROUP,443/tcp,TLS Weak Cipher Suites,The server accepts weak cipher suites,Disable weak ciphers,CVE-2016-2183,1001,2,3,5.0,7.5
