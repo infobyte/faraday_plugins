@@ -1,3 +1,8 @@
+1.32.1 [Dec 15h, 2026]:
+---
+ * [FIX] Fortify plugin hardens FPR/XML parsing (size cap, depth/zip bombs, XXE, BOM) and fails the import with a clear error on invalid reports instead of importing them empty. #422
+ * [FIX] Ip360 plugin imports report files again and no longer aborts on malformed CSV reports (invalid ports, non-numeric CVSS, missing columns or short rows). #425
+
 1.32.0 [Nov 25th, 2026]:
 ---
  * [ADD] Prowler plugin now parses CSV reports (semicolon separated, v3 and v4+ columns). #399
