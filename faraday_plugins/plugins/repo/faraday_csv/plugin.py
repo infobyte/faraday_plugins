@@ -10,8 +10,7 @@ from ast import literal_eval
 
 # Local application imports
 from faraday_plugins.plugins.plugin import PluginCSVFormat
-
-MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 
 
 
@@ -72,11 +71,8 @@ class CSVParser:
         self.items = self.parse_csv(csv_output)
 
     def parse_csv(self, output):
-        previous_limit = csv.field_size_limit(MAX_CSV_FIELD_SIZE)
-        try:
+        with csv_field_size_limit():
             return self._parse_csv(output)
-        finally:
-            csv.field_size_limit(previous_limit)
 
     def _parse_csv(self, output):
         items = []

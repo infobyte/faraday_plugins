@@ -9,9 +9,8 @@ import csv
 import io
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 from faraday_plugins.plugins.repo.orca_json.mapper import OrcaFindingsMixin, csv_row_to_finding
-
-MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
 
 __author__ = "David Kraus"
 __copyright__ = "Copyright (c) 2026, Infobyte LLC"
@@ -45,11 +44,8 @@ class OrcaCSV(OrcaFindingsMixin, PluginCSVFormat):
         return super().report_belongs_to(file_csv_headers=headers, **kwargs)
 
     def parseOutputString(self, output, debug=False):
-        previous_limit = csv.field_size_limit(MAX_CSV_FIELD_SIZE)
-        try:
+        with csv_field_size_limit():
             return self._parse_output_string(output, debug)
-        finally:
-            csv.field_size_limit(previous_limit)
 
     def _parse_output_string(self, output, debug=False):
         output = output.lstrip("﻿")

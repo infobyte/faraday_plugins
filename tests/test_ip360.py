@@ -5,7 +5,8 @@ import json
 import pytest
 
 from faraday_plugins.plugins.manager import PluginsManager
-from faraday_plugins.plugins.repo.ip360.plugin import MAX_CSV_FIELD_SIZE, Ip360Parser, build_refs, parse_port
+from faraday_plugins.plugins.plugins_utils import MAX_CSV_FIELD_SIZE
+from faraday_plugins.plugins.repo.ip360.plugin import Ip360Parser, build_refs, parse_port
 
 COLUMNS = [
     "IP", "OS", "NetBIOS Name", "NetBIOS Domain", "Port", "Vulnerability",

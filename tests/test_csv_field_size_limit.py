@@ -4,6 +4,7 @@ Test cases for the per-parse CSV field size limit of the CSV plugins
 
 import csv
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -102,4 +103,53 @@ class TestCSVFieldSizeLimit:
         with pytest.raises(csv.Error, match="field larger than field limit"):
             plugin.processReport(report)
 
+        assert csv.field_size_limit() == caller_limit
+
+
+class TestCSVFieldSizeLimitAcrossThreads:
+    # Each thread waits this long for the other; with the lock the first one times out and goes on.
+    WAIT_SECONDS = 2
+
+    @staticmethod
+    def pause_at_first_host(plugin, pause):
+        create_host = plugin.createAndAddHost
+
+        def create_host_after_pause(*args, **kwargs):
+            pause()
+            return create_host(*args, **kwargs)
+
+        plugin.createAndAddHost = create_host_after_pause
+
+    def test_parse_that_ends_first_doesnt_lower_the_limit_of_one_still_running(self, tmp_path, caller_limit):
+        """The second parse starts inside the first one, and the first one ends before the second reads its 1 MB row."""
+        report = write_three_row_report(tmp_path, DATA / "tenableio" / "tenableio_csv_export.csv",
+                                        "Name", "Plugin Output", "x" * LARGE_FIELD)
+        first_inside, second_inside, first_done = threading.Event(), threading.Event(), threading.Event()
+        plugins = {"first": TenableIOCSVExport(), "second": TenableIOCSVExport()}
+        errors = {}
+        self.pause_at_first_host(
+            plugins["first"], lambda: (first_inside.set(), second_inside.wait(self.WAIT_SECONDS)))
+        self.pause_at_first_host(
+            plugins["second"], lambda: (second_inside.set(), first_done.wait(self.WAIT_SECONDS)))
+
+        def run(name, done=None):
+            try:
+                plugins[name].processReport(report)
+            except Exception as e:
+                errors[name] = e
+            finally:
+                if done is not None:
+                    done.set()
+
+        first = threading.Thread(target=run, args=("first", first_done))
+        second = threading.Thread(target=run, args=("second",))
+        first.start()
+        assert first_inside.wait(10 * self.WAIT_SECONDS)
+        second.start()
+        first.join(10 * self.WAIT_SECONDS)
+        second.join(10 * self.WAIT_SECONDS)
+
+        assert not first.is_alive() and not second.is_alive()
+        assert errors == {}
+        assert [len(imported_vulns(plugin)) for plugin in plugins.values()] == [3, 3]
         assert csv.field_size_limit() == caller_limit

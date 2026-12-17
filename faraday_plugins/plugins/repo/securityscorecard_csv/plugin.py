@@ -6,9 +6,8 @@ See the file 'doc/LICENSE' for the license information
 
 import io
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 import csv
-
-MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
 
 
 __author__ = "Erodriguez"
@@ -36,11 +35,8 @@ class SecScoreCard(PluginCSVFormat):
         self.framework_version = "1.0.1"
 
     def parseOutputString(self, output):
-        previous_limit = csv.field_size_limit(MAX_CSV_FIELD_SIZE)
-        try:
+        with csv_field_size_limit():
             return self._parse_output_string(output)
-        finally:
-            csv.field_size_limit(previous_limit)
 
     def _parse_output_string(self, output):
         reader = csv.DictReader(io.StringIO(output), delimiter=",")
