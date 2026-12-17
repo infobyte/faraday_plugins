@@ -238,6 +238,25 @@ class TestMalformedCSV:
 
 
 class TestMalformedCSVThroughProcessReport:
+    @pytest.mark.parametrize("plugin_class, build_input", [
+        pytest.param(OrcaCSV, orca_csv_input, id="orca_csv"),
+        pytest.param(TenableIOCSVExport, tenableio_input, id="tenableio_csv"),
+        pytest.param(GoogleSCCCSV, google_scc_input, id="google_scc_csv"),
+        pytest.param(SaintPlugin, saint_input, id="saint"),
+    ])
+    def test_invalid_utf8_in_a_row_fails_the_whole_import(self, tmp_path, plugin_class, build_input):
+        # These plugins get the whole text: PluginBase decodes the file before parsing, so nothing is imported.
+        lines = build_input().encode().split(b"\n")
+        lines[2] = b"\xff\xfe" + lines[2]
+        path = tmp_path / "report.csv"
+        path.write_bytes(b"\n".join(lines))
+        plugin = plugin_class()
+
+        with pytest.raises(UnicodeDecodeError, match="'utf-8' codec can't decode byte 0xff"):
+            plugin.processReport(path)
+
+        assert imported_vulns(plugin) == []
+
     @pytest.mark.parametrize("plugin_class, report", [
         pytest.param(FaradayCSVPlugin, faraday_csv_input(), id="faraday_csv"),
         pytest.param(Appscan_CSV_Plugin, APPSCAN_PREAMBLE + appscan_input(), id="appscan_csv"),
