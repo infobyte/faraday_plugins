@@ -11,6 +11,7 @@ import json
 from datetime import datetime
 from dataclasses import dataclass
 from faraday_plugins.plugins.plugin import PluginJsonFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 
 __author__ = "Diego Nadares"
 __copyright__ = "Copyright (c) 2020, Infobyte LLC"
@@ -201,7 +202,7 @@ def parse_csv_records(output):
     output = output.lstrip("\ufeff")
     reader = csv.DictReader(io.StringIO(output), delimiter=";")
     issues = []
-    for row in reader:
+    for row in iter_csv_rows(reader):
         if (row.get("STATUS") or "").strip().upper() != "FAIL":
             continue
         if (row.get("MUTED") or "").strip().lower() == "true":

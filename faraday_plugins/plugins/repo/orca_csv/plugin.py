@@ -10,6 +10,7 @@ import io
 import sys
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 from faraday_plugins.plugins.repo.orca_json.mapper import OrcaFindingsMixin, csv_row_to_finding
 
 __author__ = "David Kraus"
@@ -47,9 +48,9 @@ class OrcaCSV(OrcaFindingsMixin, PluginCSVFormat):
         csv.field_size_limit(sys.maxsize)
         output = output.lstrip("﻿")
         reader = csv.DictReader(io.StringIO(output), delimiter=self.detect_delimiter(output))
-        if not reader.fieldnames:
+        if not read_csv_header(reader):
             return
-        self.process_findings(csv_row_to_finding(row) for row in reader)
+        self.process_findings(csv_row_to_finding(row) for row in iter_csv_rows(reader))
 
     @classmethod
     def detect_delimiter(cls, output):

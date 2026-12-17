@@ -16,6 +16,11 @@ from faraday_plugins.plugins.repo.faradayasset_csv.plugin import AssetCSVPlugin
 from faraday_plugins.plugins.repo.faradaycredential_csv.plugin import CredentialCSVPlugin
 from faraday_plugins.plugins.repo.google_scc_csv.plugin import GoogleSCCCSV
 from faraday_plugins.plugins.repo.ip360.plugin import Ip360Plugin
+from faraday_plugins.plugins.repo.nessus_sc.plugin import NessusScPlugin
+from faraday_plugins.plugins.repo.orca_csv.plugin import OrcaCSV
+from faraday_plugins.plugins.repo.owasp.plugin import owaspDependencyCheckPlugin
+from faraday_plugins.plugins.repo.prowler.plugin import ProwlerPlugin
+from faraday_plugins.plugins.repo.saint.plugin import SaintPlugin
 from faraday_plugins.plugins.repo.tenableio_csv.plugin import TenableIOCSVExport
 
 DATA = Path.cwd() / "tests" / "data"
@@ -113,6 +118,38 @@ def google_scc_input(header=None, broken_middle=False):
     return fixture_input(DATA / "google_scc" / "google_scc_export.csv", "finding.category", header, broken_middle)
 
 
+def orca_csv_input(header=None, broken_middle=False):
+    return fixture_input(DATA / "orca" / "orca_discovery_export.csv", "Name", header, broken_middle)
+
+
+def saint_input(header=None, broken_middle=False):
+    return fixture_input(DATA / "saint" / "saint_ok.csv", "Tutorial", header, broken_middle)
+
+
+OWASP_HEADER = ("Project,ScanDate,DependencyName,DependencyPath,Description,CVE,CWE,CVSSv3_BaseSeverity,"
+                "CVSSv3,CVSSv2,Vulnerability\n")
+
+
+def owasp_input(header=OWASP_HEADER, broken_middle=False):
+    rows = [f"project{index},2024-01-01,lib{index},/lib{index}.jar,Desc,CVE-2021-000{index},,HIGH,,,Vuln {index}\n"
+            for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
+
+
+NESSUS_SC_HEADER = ("Plugin Name,Severity,IP Address,DNS Name,Protocol,Port,Description,Solution,"
+                    "CVSS V3 Vector,CVSS V2 Vector,See Also,Cross References,CVE\n")
+
+
+def nessus_sc_input(header=NESSUS_SC_HEADER, broken_middle=False):
+    rows = [f"Plugin {index},High,10.0.0.{index},host{index},TCP,80,Desc,Fix,,,,,\n" for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle)
+
+
+def prowler_csv_input(header="CHECK_ID;STATUS;SEVERITY;PROVIDER;CHECK_TITLE;RESOURCE_UID\n", broken_middle=False):
+    rows = [f"check_{index};FAIL;high;aws;Check {index};arn:aws:s3:::bucket{index}\n" for index in range(ROWS)]
+    return report_lines(header, rows, broken_middle, delimiter=";")
+
+
 def parse_text(plugin, report):
     plugin.parseOutputString(report)
 
@@ -138,6 +175,11 @@ PLUGINS = [
     pytest.param(AssetCSVPlugin, asset_csv_input, parse_text, "asset,descr\ription,os,mac_address\n",
                  id="faradayasset_csv"),
     pytest.param(CobaltPlugin, cobalt_input, parse_text, "Token,Ta\rg,Title\n", id="cobalt"),
+    pytest.param(OrcaCSV, orca_csv_input, parse_text, "Name,Cve\rId,CvssSeverity\n", id="orca_csv"),
+    pytest.param(SaintPlugin, saint_input, parse_text, "IP Address,Host\rname\n", id="saint"),
+    pytest.param(owaspDependencyCheckPlugin, owasp_input, parse_text, "Project,Scan\rDate\n", id="owasp"),
+    pytest.param(NessusScPlugin, nessus_sc_input, parse_text, "IP Address,DNS\r Name\n", id="nessus_sc"),
+    pytest.param(ProwlerPlugin, prowler_csv_input, parse_text, "CHECK_ID;STA\rTUS;SEVERITY\n", id="prowler_csv"),
 ]
 
 

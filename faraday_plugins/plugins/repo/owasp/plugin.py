@@ -11,6 +11,7 @@ See the file 'doc/LICENSE' for the license information
 """
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 
 
 severity_map = {
@@ -36,13 +37,8 @@ class owaspDependencyCheckPlugin(PluginCSVFormat):
         self.csv_headers = {"Project", "ScanDate", "DependencyName", "DependencyPath", "Description"}
 
     def parseOutputString(self, output):
-        try:
-            reader = csv.DictReader(io.StringIO(output))
-        except Exception as e:
-            print(f"Error parsing output: {e}")
-            return None
-
-        for row in reader:
+        reader = csv.DictReader(io.StringIO(output))
+        for row in iter_csv_rows(reader):
             ip = row.get("Project")
             description = row.get("Description")
             dep_name = row.get('DependencyName')
