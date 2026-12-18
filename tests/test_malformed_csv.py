@@ -21,6 +21,7 @@ from faraday_plugins.plugins.repo.orca_csv.plugin import OrcaCSV
 from faraday_plugins.plugins.repo.owasp.plugin import owaspDependencyCheckPlugin
 from faraday_plugins.plugins.repo.prowler.plugin import ProwlerPlugin
 from faraday_plugins.plugins.repo.saint.plugin import SaintPlugin
+from faraday_plugins.plugins.repo.securityscorecard_csv.plugin import SecScoreCard
 from faraday_plugins.plugins.repo.tenableio_csv.plugin import TenableIOCSVExport
 
 DATA = Path.cwd() / "tests" / "data"
@@ -126,6 +127,11 @@ def saint_input(header=None, broken_middle=False):
     return fixture_input(DATA / "saint" / "saint_ok.csv", "Tutorial", header, broken_middle)
 
 
+def securityscorecard_input(header=None, broken_middle=False):
+    return fixture_input(DATA / "securityscorecard" / "securityscorecard_issues.csv", "ISSUE TYPE TITLE",
+                         header, broken_middle)
+
+
 OWASP_HEADER = ("Project,ScanDate,DependencyName,DependencyPath,Description,CVE,CWE,CVSSv3_BaseSeverity,"
                 "CVSSv3,CVSSv2,Vulnerability\n")
 
@@ -180,6 +186,8 @@ PLUGINS = [
     pytest.param(owaspDependencyCheckPlugin, owasp_input, parse_text, "Project,Scan\rDate\n", id="owasp"),
     pytest.param(NessusScPlugin, nessus_sc_input, parse_text, "IP Address,DNS\r Name\n", id="nessus_sc"),
     pytest.param(ProwlerPlugin, prowler_csv_input, parse_text, "CHECK_ID;STA\rTUS;SEVERITY\n", id="prowler_csv"),
+    pytest.param(SecScoreCard, securityscorecard_input, parse_text, "LABEL,PROV\rIDER,HOSTNAME\n",
+                 id="securityscorecard_csv"),
 ]
 
 
@@ -423,3 +431,17 @@ class TestCobaltThroughProcessReport:
         plugin.processReport(path)
 
         assert len(imported_vulns(plugin)) == ROWS
+
+
+class TestSecurityScorecardShortRows:
+    def test_missing_trailing_columns_are_empty_not_none(self, tmp_path):
+        header = "ISSUE ID,ISSUE TYPE TITLE,ISSUE TYPE SEVERITY,ISSUE RECOMMENDATION,DESCRIPTION,HOSTNAME,IP ADDRESSES,DATA\n"
+        path = tmp_path / "issues.csv"
+        path.write_text(header + "1001,Weak TLS,MEDIUM,Fix,Desc,host.example.com,10.0.0.1\n")
+        plugin = SecScoreCard()
+
+        plugin.processReport(path)
+
+        [vuln] = imported_vulns(plugin)
+        assert vuln["data"] == ""
+        assert vuln["name"] == "Weak TLS"
