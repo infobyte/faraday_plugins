@@ -7,6 +7,7 @@ import csv
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginBase
 from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 
 MAX_PORT = 65535
 MAX_PORT_DIGITS = len(str(MAX_PORT))
@@ -82,9 +83,10 @@ class Ip360Parser:
 
     def parse(self):
         # Long descriptions can exceed csv's default 128 KiB per field, so allow up
-        # to 5 MB; a larger field raises csv.Error and fails the import.
+        # to 5 MB; a larger field (or a malformed row) raises MalformedCSVError with
+        # its line and fails the import.
         with csv_field_size_limit():
-            rows = list(self.csv_reader)
+            rows = list(iter_csv_rows(self.csv_reader))
 
         result = []
         for row in rows:

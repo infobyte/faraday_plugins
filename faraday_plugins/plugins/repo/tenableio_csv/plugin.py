@@ -10,6 +10,7 @@ import io
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 from faraday_plugins.plugins.plugins_utils import csv_field_size_limit, get_severity_from_cvss
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 
 __author__ = "Gabriel Franco"
 __copyright__ = "Copyright (c) 2026, Infobyte LLC"
@@ -59,13 +60,13 @@ class TenableIOCSVExport(PluginCSVFormat):
 
     def _parse_output_string(self, output, debug=False):
         reader = csv.DictReader(io.StringIO(output), delimiter=",")
-        if not reader.fieldnames:
+        if not read_csv_header(reader):
             return
 
         hosts = {}
         services = {}
 
-        for row in reader:
+        for row in iter_csv_rows(reader):
             address = (row.get("IP Address") or row.get("Host") or "").strip()
             name = (row.get("Name") or "").strip()
             if not address or not name:

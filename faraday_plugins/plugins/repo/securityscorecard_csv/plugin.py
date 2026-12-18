@@ -7,6 +7,7 @@ See the file 'doc/LICENSE' for the license information
 import io
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 import csv
 
 
@@ -39,8 +40,10 @@ class SecScoreCard(PluginCSVFormat):
             return self._parse_output_string(output)
 
     def _parse_output_string(self, output):
-        reader = csv.DictReader(io.StringIO(output), delimiter=",")
-        for row in reader:
+        # Short rows read their missing columns as "" instead of None ("None" once passed through str()).
+        reader = csv.DictReader(io.StringIO(output), delimiter=",", restval="")
+        # Malformed rows raise MalformedCSVError with their line and fail the import.
+        for row in iter_csv_rows(reader):
             path = row.get("IP ADDRESSES")
             if not path:
                 path = row.get("FINAL URL")

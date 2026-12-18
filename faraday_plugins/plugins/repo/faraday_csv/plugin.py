@@ -6,12 +6,60 @@ See the file 'doc/LICENSE' for the license information
 # Standard library imports
 import re
 import csv
+import json
 from ast import literal_eval
 
 # Local application imports
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 
+
+
+CSV_ERRORS = (csv.Error, UnicodeDecodeError)
+LITERAL_EVAL_ERRORS = (ValueError, SyntaxError, TypeError, MemoryError, RecursionError)
+
+
+class MalformedCSVError(csv.Error):
+    """The report isn't valid CSV. Raised so Faraday marks the import as failed instead of importing part of it."""
+
+
+def is_json_serializable(value):
+    """literal_eval() also builds sets, complex numbers and bytes, which can't be sent to Faraday."""
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return True
+
+
+def is_true(value):
+    """Boolean columns hold "True"/"False" in any case; a missing or short-row value is False."""
+    return (value or "").strip().capitalize() == "True"
+
+
+def read_csv_header(reader):
+    """Return the DictReader header, raising MalformedCSVError if it can't be read."""
+    try:
+        return reader.fieldnames
+    except CSV_ERRORS as e:
+        raise MalformedCSVError(f"Malformed CSV header: {e}") from e
+
+
+def iter_csv_rows(reader):
+    """Yield the rows of a csv reader, raising MalformedCSVError with the line of the malformed data."""
+    iterator = iter(reader)
+    # csv.reader counts the malformed line in line_num and DictReader doesn't: keep the last good line.
+    # Any iterable of rows is accepted; one without line_num reports line 0.
+    lines_read = getattr(reader, "line_num", 0)
+    while True:
+        try:
+            row = next(iterator)
+        except StopIteration:
+            return
+        except CSV_ERRORS as e:
+            raise MalformedCSVError(f"Malformed CSV after line {lines_read}: {e}") from e
+        lines_read = getattr(reader, "line_num", lines_read)
+        yield row
 
 
 class CSVParser:
@@ -77,7 +125,10 @@ class CSVParser:
     def _parse_csv(self, output):
         items = []
         reader = csv.DictReader(output, delimiter=',')
-        obj_to_import = self.check_objects_to_import(reader.fieldnames)
+        fieldnames = read_csv_header(reader)
+        if not fieldnames:
+            return items
+        obj_to_import = self.check_objects_to_import(fieldnames)
         if not obj_to_import:
             return items
 
@@ -85,7 +136,7 @@ class CSVParser:
             index = reader.fieldnames.index('ip')
             reader.fieldnames[index] = "target"
         custom_fields_names = self.get_custom_fields_names(reader.fieldnames)
-        for row in reader:
+        for row in iter_csv_rows(reader):
             self.data = {
                 'row_with_service': False,
                 'row_with_vuln': False
@@ -179,12 +230,12 @@ class CSVParser:
         self.data['target'] = row['target']
         for item in self.host_data:
             if item == "hostnames":
-                self.data[item] = self.build_hostnames_list(row)
+                self.data[item] = self.parse_list_field(item, row.get(item))
                 continue
 
             if item in row:
                 if item == "host_tags":
-                    self.data[item] = literal_eval(row[item] if row[item] else '[]')
+                    self.data[item] = self.parse_list_field(item, row[item])
                 else:
                     self.data[item] = row[item]
             else:
@@ -201,7 +252,7 @@ class CSVParser:
                         self.data[item] = "open"
                         continue
                 elif item == 'service_tags':
-                    self.data[item] = literal_eval(row[item])
+                    self.data[item] = self.parse_list_field(item, row[item])
                     continue
                 self.data[item] = row[item]
             else:
@@ -218,7 +269,7 @@ class CSVParser:
         }
 
         if "web_vulnerability" in row:
-            self.data['web_vulnerability'] = True if row['web_vulnerability'].capitalize() == "True" else False
+            self.data['web_vulnerability'] = is_true(row['web_vulnerability'])
         else:
             self.data['web_vulnerability'] = False
 
@@ -226,27 +277,46 @@ class CSVParser:
             if item in row:
                 if "impact_" in item:
                     impact = re.match(r"impact_(\w+)", item).group(1)
-                    impact_dict[impact] = True if row[item].capitalize() == "True" else False
+                    impact_dict[impact] = is_true(row[item])
                 elif item in ["refs", "policyviolations", "cve", "tags"]:
-                    self.data[item] = literal_eval(row[item] if row[item] else '[]')
-                elif "confirmed" in item:
-                    self.data[item] = True if row[item].capitalize() == "True" else False
+                    self.data[item] = self.parse_list_field(item, row[item])
+                elif item == "confirmed":
+                    self.data[item] = is_true(row[item])
                 else:
                     self.data[item] = row[item]
+            elif item == "confirmed":
+                # The server rejects the whole report if confirmed is null.
+                self.data[item] = False
             else:
                 self.data[item] = None
 
         self.data['impact'] = impact_dict
         self.data['custom_fields'] = self.parse_custom_fields(row, custom_fields_names)
 
-    def build_hostnames_list(self, row):
-        hostnames = []
-        if "hostnames" in row:
-            try:
-                hostnames = literal_eval(row['hostnames'])
-            except (ValueError, SyntaxError):
-                self.logger.error("Hostname not valid. Faraday will set it as empty.")
-        return hostnames
+    def parse_list_field(self, field, value):
+        """
+        Parse a list column, written by the Faraday export as a Python list (e.g. "['a', 'b']").
+        Anything else is kept as comma separated values instead of being dropped.
+        """
+        if not value or not value.strip():
+            return []
+        try:
+            parsed = literal_eval(value)
+        except LITERAL_EVAL_ERRORS:
+            parsed = None
+        if isinstance(parsed, str):
+            parsed = [parsed]
+        if not isinstance(parsed, (list, tuple, set)):
+            self.logger.warning("Column %s isn't a list, importing it as comma separated values", field)
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return [item if self.is_list_item(field, item) else str(item) for item in parsed]
+
+    @staticmethod
+    def is_list_item(field, item):
+        if isinstance(item, str):
+            return True
+        # The export writes refs as {'name': ..., 'type': ...} dicts; every other list holds strings.
+        return field == "refs" and isinstance(item, dict) and is_json_serializable(item)
 
     @staticmethod
     def parse_vuln_impact(impact):
@@ -268,9 +338,10 @@ class CSVParser:
         for cf_name in custom_fields_names:
             cf_value = row["cf_" + cf_name]
             try:
-                custom_fields[cf_name] = literal_eval(cf_value)
-            except (ValueError, SyntaxError):
-                custom_fields[cf_name] = cf_value
+                value = literal_eval(cf_value)
+            except LITERAL_EVAL_ERRORS:
+                value = cf_value
+            custom_fields[cf_name] = value if is_json_serializable(value) else cf_value
 
         return custom_fields
 

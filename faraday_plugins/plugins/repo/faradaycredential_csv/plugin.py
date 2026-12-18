@@ -7,6 +7,7 @@ See the file 'doc/LICENSE' for the license information
 import csv
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 
 __author__ = "David Kraus"
 __copyright__ = "Copyright (c) 2026, Faraday Security LLC"
@@ -23,22 +24,22 @@ _ENDPOINT_COLS = {"endpoint", "url", "site"}
 _ALL_HEADER_NAMES = _USERNAME_COLS | _PASSWORD_COLS | _ENDPOINT_COLS
 
 
-def _is_header_line(line):
-    """Return True if `line` looks like a CSV header row."""
+def _header_delimiter(line):
+    """Return the delimiter of `line` if it looks like a CSV header row, else None."""
     for delim in (",", "\t", ";", "|"):
         parts = [p.strip().lower() for p in line.split(delim)]
         if (len(parts) >= 2 and
                 any(p in _USERNAME_COLS for p in parts) and
                 any(p in _PASSWORD_COLS for p in parts)):
-            return True
+            return delim
     colon_parts = [p.strip().lower() for p in line.split(":")]
     if len(colon_parts) == 2:
         # Exactly "username_keyword:password_keyword" is unambiguously a header.
         if colon_parts[0] in _USERNAME_COLS and colon_parts[1] in _PASSWORD_COLS:
-            return True
+            return ":"
     if len(colon_parts) >= 3 and all(p in _ALL_HEADER_NAMES for p in colon_parts):
-        return True
-    return False
+        return ":"
+    return None
 
 
 class CredentialCSVPlugin(PluginCSVFormat):
@@ -109,42 +110,33 @@ class CredentialCSVPlugin(PluginCSVFormat):
         if not lines:
             return
 
-        if _is_header_line(lines[0]):
-            self._parse_csv_with_headers(clean)
+        delimiter = _header_delimiter(lines[0])
+        if delimiter:
+            self._parse_csv_with_headers(clean, delimiter)
         else:
             self._parse_colon_dump(lines)
 
-    def _parse_csv_with_headers(self, content):
-        f = StringIO(content)
-        try:
-            dialect = csv.Sniffer().sniff(content[:2048])
-            f.seek(0)
-            reader = csv.DictReader(f, dialect=dialect)
-            headers = [h.strip().lstrip("﻿").lower() for h in (reader.fieldnames or [])]
-            reader.fieldnames = headers
+    def _parse_csv_with_headers(self, content, delimiter):
+        # The delimiter comes from the header line: csv.Sniffer guesses wrong (or fails) on long values.
+        reader = csv.DictReader(StringIO(content), delimiter=delimiter)
+        headers = [h.strip().lstrip("\ufeff").lower() for h in (read_csv_header(reader) or [])]
+        reader.fieldnames = headers
 
-            username_col = next((h for h in headers if h in _USERNAME_COLS), None)
-            password_col = next((h for h in headers if h in _PASSWORD_COLS), None)
-            endpoint_col = next((h for h in headers if h in _ENDPOINT_COLS), None)
+        username_col = next((h for h in headers if h in _USERNAME_COLS), None)
+        password_col = next((h for h in headers if h in _PASSWORD_COLS), None)
+        endpoint_col = next((h for h in headers if h in _ENDPOINT_COLS), None)
 
-            if not username_col or not password_col:
-                self.logger.error(f"Cannot find username/password columns in headers: {headers}")
-                return
+        if not username_col or not password_col:
+            self.logger.error(f"Cannot find username/password columns in headers: {headers}")
+            return
 
-            for row in reader:
-                username = (row.get(username_col) or "").strip()
-                password = (row.get(password_col) or "").strip()
-                endpoint = (row.get(endpoint_col) or "").strip() if endpoint_col else ""
-                if username and password:
-                    self._add_credential(username, password, endpoint)
-        except csv.Error as e:
-            self.logger.error(f"CSV parsing error: {e}")
-        except StopIteration:
-            self.logger.error("Empty CSV file")
-        except Exception as e:
-            self.logger.error(f"Unexpected error: {e}")
-        finally:
-            f.close()
+        # Malformed rows raise MalformedCSVError: the import fails instead of keeping the rows before them.
+        for row in iter_csv_rows(reader):
+            username = (row.get(username_col) or "").strip()
+            password = (row.get(password_col) or "").strip()
+            endpoint = (row.get(endpoint_col) or "").strip() if endpoint_col else ""
+            if username and password:
+                self._add_credential(username, password, endpoint)
 
     def _parse_colon_dump(self, lines):
         """Parse colon-separated credential dumps.

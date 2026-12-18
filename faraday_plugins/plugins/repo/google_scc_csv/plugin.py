@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
 from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 
 __author__ = "David Kraus"
 __copyright__ = "Copyright (c) 2026, Infobyte LLC"
@@ -66,12 +67,12 @@ class GoogleSCCCSV(PluginCSVFormat):
     def _parse_output_string(self, output, debug=False):
         output = output.lstrip("\ufeff")
         reader = csv.DictReader(io.StringIO(output), delimiter=self.detect_delimiter(output))
-        if not reader.fieldnames:
+        if not read_csv_header(reader):
             return
 
         hosts = {}
         vulns = {}
-        for row in reader:
+        for row in iter_csv_rows(reader):
             # The export separates every finding with an empty row.
             if not self.get(row, "finding.name"):
                 continue

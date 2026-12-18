@@ -6,6 +6,7 @@ See the file 'doc/LICENSE' for the license information
 """
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 from urllib.parse import urlparse
 import csv
 import io
@@ -36,12 +37,14 @@ class CobaltParser:
     """
     def __init__(self, output):
 
-        reader = csv.DictReader(io.StringIO(output))
-        self.headers = reader.fieldnames
+        # Exports drop the empty trailing columns: read them as "" instead of None.
+        reader = csv.DictReader(io.StringIO(output), restval="")
+        self.headers = read_csv_header(reader)
         self.rows = []
-        for row in reader:
+        # Malformed rows raise MalformedCSVError: the import fails instead of importing nothing.
+        for row in iter_csv_rows(reader):
             for k, v in row.items():
-                if v.startswith("'"):
+                if isinstance(v, str) and v.startswith("'"):
                     row[k] = v[1:]
             self.rows.append(row)
 
@@ -61,11 +64,7 @@ class CobaltPlugin(PluginCSVFormat):
         self.framework_version = "1.0.1"
 
     def parseOutputString(self, output):
-        try:
-            parser = CobaltParser(output)
-        except:
-            print("Error parser output")
-            return None
+        parser = CobaltParser(output)
 
         for row in parser.rows:
             url = row['BrowserUrl']

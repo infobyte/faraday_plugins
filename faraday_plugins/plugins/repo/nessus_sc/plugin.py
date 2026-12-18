@@ -6,6 +6,7 @@ See the file 'doc/LICENSE' for the license information
 """
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 import csv
 import io
 
@@ -35,13 +36,8 @@ class NessusScPlugin(PluginCSVFormat):
         self.framework_version = "1.0.0"
 
     def parseOutputString(self, output):
-        try:
-            reader = csv.DictReader(io.StringIO(output))
-        except:
-            print("Error parser output")
-            return None
-
-        for row in reader:
+        reader = csv.DictReader(io.StringIO(output))
+        for row in iter_csv_rows(reader):
             ip = row['IP Address']
             hostname = row['DNS Name']
             h_id = self.createAndAddHost(name=ip, hostnames=hostname)

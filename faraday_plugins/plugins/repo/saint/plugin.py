@@ -6,6 +6,7 @@ See the file 'doc/LICENSE' for the license information
 """
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 from faraday_plugins.plugins.plugins_utils import get_severity_from_cvss
 import csv
 import io
@@ -33,13 +34,8 @@ class SaintPlugin(PluginCSVFormat):
         self.csv_headers = {'IP Address', 'Hostname', 'System Type', 'Severity Level', 'Severity'}
 
     def parseOutputString(self, output):
-        try:
-            reader = csv.DictReader(io.StringIO(output))
-        except Exception as e:
-            print(f"Error parsing output {e}")
-            return None
-
-        for row in reader:
+        reader = csv.DictReader(io.StringIO(output))
+        for row in iter_csv_rows(reader):
             host_id = self.createAndAddHost(
                 name=row.get("IP Address", ""),
                 os=row.get("System Class") or "unknown",

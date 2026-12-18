@@ -9,6 +9,7 @@ from faraday_plugins.plugins.plugin import PluginCSVFormat
 from itertools import islice
 import csv
 from dateutil.parser import parse
+from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 
 __author__ = "Erodriguez"
 __copyright__ = "Copyright (c) 2019, Infobyte LLC"
@@ -45,7 +46,7 @@ class Appscan_CSV_Plugin(PluginCSVFormat):
             print("Error parser output")
             return None
 
-        for row in reader:
+        for row in iter_csv_rows(reader):
             #Skip Fix Group
             if row["Issue Id"] == "Fix Group Attributes:":
                 break
