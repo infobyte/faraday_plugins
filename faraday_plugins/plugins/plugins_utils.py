@@ -67,6 +67,23 @@ class VulnerabilitySeverity(Enum):
     HIGH = 4
     CRITICAL = 5
 
+
+def strtobool(value: str) -> bool:
+    """Convert a string representation of truth to a bool.
+
+    Same contract as the removed ``distutils.util.strtobool`` (Python 3.12+):
+    true values are 'y', 'yes', 't', 'true', 'on' and '1'; false values are
+    'n', 'no', 'f', 'false', 'off' and '0', case-insensitive. Anything else
+    raises ValueError.
+    """
+    lowered = value.lower()
+    if lowered in ('y', 'yes', 't', 'true', 'on', '1'):
+        return True
+    if lowered in ('n', 'no', 'f', 'false', 'off', '0'):
+        return False
+    raise ValueError(f"invalid truth value {value!r}")
+
+
 def get_vulnweb_url_fields(url):
     """Given a URL, return kwargs to pass to createAndAddVulnWebToService."""
     parse = urlsplit(url)

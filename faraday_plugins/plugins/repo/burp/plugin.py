@@ -7,14 +7,13 @@ See the file 'doc/LICENSE' for the license information
 import binascii
 import re
 import base64
-import distutils.util  # pylint: disable=import-error
 from urllib.parse import urlsplit
 import lxml.etree as ET
 
 from bs4 import BeautifulSoup, Comment
 
 from faraday_plugins.plugins.plugin import PluginXMLFormat
-from faraday_plugins.plugins.plugins_utils import CVE_regex, CWE_regex
+from faraday_plugins.plugins.plugins_utils import CVE_regex, CWE_regex, strtobool
 
 __author__ = "Francisco Amato"
 __copyright__ = "Copyright (c) 2013, Infobyte LLC"
@@ -158,7 +157,7 @@ class Item:
         it has it.
         """
         if node is not None:
-            encoded = distutils.util.strtobool(node.get('base64', 'false'))
+            encoded = strtobool(node.get('base64', 'false'))
             if encoded:
                 text = node.text or ""
                 text += "=" * (-len(text) % 4)
