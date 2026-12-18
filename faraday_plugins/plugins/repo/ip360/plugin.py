@@ -4,9 +4,9 @@ Copyright (C) 2018  Infobyte LLC (http://www.infobytesec.com/)
 See the file 'doc/LICENSE' for the license information
 """
 import csv
-import sys
 from io import StringIO
 from faraday_plugins.plugins.plugin import PluginBase
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows
 
 MAX_PORT = 65535
@@ -82,14 +82,11 @@ class Ip360Parser:
         self.csv_reader = csv.DictReader(self.csv_content, delimiter=',', quotechar='"')
 
     def parse(self):
-        # Long descriptions can exceed csv's default 128 KiB per field, which
-        # raises csv.Error. The limit is process-wide, so restore it after reading.
-        previous_limit = csv.field_size_limit(sys.maxsize)
-        try:
-            # Malformed rows raise MalformedCSVError with their line instead of a bare csv.Error.
+        # Long descriptions can exceed csv's default 128 KiB per field, so allow up
+        # to 5 MB; a larger field (or a malformed row) raises MalformedCSVError with
+        # its line and fails the import.
+        with csv_field_size_limit():
             rows = list(iter_csv_rows(self.csv_reader))
-        finally:
-            csv.field_size_limit(previous_limit)
 
         result = []
         for row in rows:

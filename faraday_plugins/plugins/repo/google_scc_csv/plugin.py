@@ -9,10 +9,10 @@ import csv
 import io
 import json
 import re
-import sys
 from urllib.parse import urlparse
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 from faraday_plugins.plugins.repo.faraday_csv.plugin import iter_csv_rows, read_csv_header
 
 __author__ = "David Kraus"
@@ -61,7 +61,10 @@ class GoogleSCCCSV(PluginCSVFormat):
         return super().report_belongs_to(file_csv_headers=headers, **kwargs)
 
     def parseOutputString(self, output, debug=False):
-        csv.field_size_limit(sys.maxsize)
+        with csv_field_size_limit():
+            return self._parse_output_string(output, debug)
+
+    def _parse_output_string(self, output, debug=False):
         output = output.lstrip("\ufeff")
         reader = csv.DictReader(io.StringIO(output), delimiter=self.detect_delimiter(output))
         if not read_csv_header(reader):

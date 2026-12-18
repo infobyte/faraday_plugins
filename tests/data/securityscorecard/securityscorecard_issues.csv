@@ -1,0 +1,5 @@
+ISSUE ID,ISSUE TYPE TITLE,ISSUE TYPE SEVERITY,ISSUE RECOMMENDATION,DESCRIPTION,HOSTNAME,IP ADDRESSES,FINAL URL,CVE,DATA,LABEL,PROVIDER
+1001,TLS Weak Cipher Suites,MEDIUM,Disable weak ciphers,"Server accepts
+weak cipher suites",www.example.test,192.0.2.10,,,cipher=RC4,network,SecurityScorecard
+1002,Outdated Web Server,HIGH,Upgrade the server,Apache 2.2 detected,api.example.test,,https://api.example.test/,CVE-2017-9798,version=2.2,application,SecurityScorecard
+1003,Open Port,LOW,Close unused ports,Port 8080 exposed,mail.example.test,,,,port=8080,network,SecurityScorecard
