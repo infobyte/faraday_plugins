@@ -1,11 +1,11 @@
 import csv
 import io
 import json
-import sys
 
 import pytest
 
 from faraday_plugins.plugins.manager import PluginsManager
+from faraday_plugins.plugins.plugins_utils import MAX_CSV_FIELD_SIZE
 from faraday_plugins.plugins.repo.ip360.plugin import Ip360Parser, build_refs, parse_port
 
 COLUMNS = [
@@ -127,7 +127,7 @@ def test_csv_limit_is_restored_when_reading_fails(monkeypatch):
     previous_limit = csv.field_size_limit()
 
     def broken_rows():
-        assert csv.field_size_limit() == sys.maxsize
+        assert csv.field_size_limit() == MAX_CSV_FIELD_SIZE
         raise csv.Error("broken row")
         yield
 

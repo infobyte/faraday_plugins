@@ -7,9 +7,9 @@ See the file 'doc/LICENSE' for the license information
 
 import csv
 import io
-import sys
 
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
 from faraday_plugins.plugins.repo.orca_json.mapper import OrcaFindingsMixin, csv_row_to_finding
 
 __author__ = "David Kraus"
@@ -44,7 +44,10 @@ class OrcaCSV(OrcaFindingsMixin, PluginCSVFormat):
         return super().report_belongs_to(file_csv_headers=headers, **kwargs)
 
     def parseOutputString(self, output, debug=False):
-        csv.field_size_limit(sys.maxsize)
+        with csv_field_size_limit():
+            return self._parse_output_string(output, debug)
+
+    def _parse_output_string(self, output, debug=False):
         output = output.lstrip("﻿")
         reader = csv.DictReader(io.StringIO(output), delimiter=self.detect_delimiter(output))
         if not reader.fieldnames:

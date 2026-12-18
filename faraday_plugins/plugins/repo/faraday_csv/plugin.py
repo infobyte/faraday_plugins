@@ -4,13 +4,14 @@ Copyright (C) 2013  Infobyte LLC (https://www.faradaysec.com/)
 See the file 'doc/LICENSE' for the license information
 """
 # Standard library imports
-import sys
 import re
 import csv
 from ast import literal_eval
 
 # Local application imports
 from faraday_plugins.plugins.plugin import PluginCSVFormat
+from faraday_plugins.plugins.plugins_utils import csv_field_size_limit
+
 
 
 class CSVParser:
@@ -70,8 +71,11 @@ class CSVParser:
         self.items = self.parse_csv(csv_output)
 
     def parse_csv(self, output):
+        with csv_field_size_limit():
+            return self._parse_csv(output)
+
+    def _parse_csv(self, output):
         items = []
-        csv.field_size_limit(sys.maxsize)
         reader = csv.DictReader(output, delimiter=',')
         obj_to_import = self.check_objects_to_import(reader.fieldnames)
         if not obj_to_import:

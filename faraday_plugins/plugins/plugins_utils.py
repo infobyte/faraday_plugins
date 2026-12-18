@@ -5,9 +5,12 @@ See the file 'doc/LICENSE' for the license information
 
 """
 # Standard library imports
+import csv
 import logging
 import os
 import re
+import threading
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from markdown import markdown
@@ -17,6 +20,24 @@ SERVICE_MAPPER = None
 CVE_regex = re.compile(r'CVE-\d{4}-\d{4,7}')
 CWE_regex = re.compile(r'CWE-\d{1,4}')
 logger = logging.getLogger(__name__)
+
+# Above csv's 128 KiB default (long descriptions, plugin outputs), but bounded.
+MAX_CSV_FIELD_SIZE = 5 * 1024 * 1024
+# csv.field_size_limit is process-wide: parses that overlap in threads would restore each other's limit.
+_csv_field_size_lock = threading.RLock()
+
+
+@contextmanager
+def csv_field_size_limit(limit=MAX_CSV_FIELD_SIZE):
+    """Raise the csv field size limit while parsing and restore the caller's afterwards, one parse at a time."""
+    with _csv_field_size_lock:
+        previous_limit = csv.field_size_limit(limit)
+        try:
+            yield
+        finally:
+            csv.field_size_limit(previous_limit)
+
+
 CVSS_RANGE = [(0.0, 0.1, 'info'),
                (0.1, 4.0, 'low'),
                (4.0, 7.0, 'med'),
